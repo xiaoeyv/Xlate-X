@@ -14,7 +14,7 @@ const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'manifest.json'), 'u
 // 允许 `node tools/make-release-notes.cjs 1.0.1` 重新生成历史版本的说明
 const requested = process.argv[2];
 if (requested && !/^\d+\.\d+\.\d+$/.test(requested)) {
-  console.error(`版本号格式不合法：${requested}（应为 X.Y.Z，例如 1.2.1）`);
+  console.error(`版本号格式不合法：${requested}（应为 X.Y.Z，例如 1.2.2）`);
   process.exit(1);
 }
 const version = requested || manifest.version;

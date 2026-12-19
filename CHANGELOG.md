@@ -11,6 +11,23 @@
 - **最低 Chrome 版本提升至 138**：`minimum_chrome_version` 由 128 调整为 138；移除 Chrome 128–137 的实验版 `window.ai` 兼容通道及 `capabilities()` / `canTranslate()` 旧分支，仅使用官方全局 `Translator` / `LanguageDetector` 的 `availability()` / `create()`；保留 API 能力检测与模型下载失败、用户手势、语言对不支持、取消等异常处理。
 - **隐私文案与文档修正**：准确区分扩展自身不包含网络请求代码与 Chrome 浏览器自身模型下载行为；明确整页翻译只读取 `title` / `alt` / `placeholder` / `aria-*` 等 DOM 属性而不读取输入框用户输入的 `value`；明确缓存保存原文前 80 字符预览（原文不超过 80 字符时即完整原文）；补充当前标签页 URL 的本地判断用途、可选 iframe 翻译与自动提示授权说明。
 
+## [1.2.2] — 2026-12-20
+
+### Added
+
+- 「推理限流」与「整页翻译段落上限」开关默认均为开启；关闭段落上限时按无上限预算下发，并同步禁用对应控件。
+- 「每秒补充令牌」「令牌桶容量」「整页翻译段落上限」改为 Apple 风格滑杆 + 可编辑数字输入：拖动与输入实时同步，change/blur 时夹紧到安全区间，开关关闭时同步禁用；兼容既有下拉选项与区间内自定义整数。
+- 新增 `smoke-content` 与 `smoke-i18n` 冒烟套件，补充调度生命周期、多帧预算、设置校验、整页/界面回归覆盖。
+
+### Fixed
+
+- 修复共享实例创建超时生命周期与迟到实例清理，避免并发等待者被互相影响或旧实例泄漏。
+- 修复 Shadow DOM 迟挂候选的静态/动态容量与过期清理，避免普通元素长期轮询或动态宿主漏挂。
+- 修复俄语/乌克兰语/印地语/马拉地语等共用文字的上下文判定、假名占比判定与混合语言外语片段检测回退。
+- 修复数学公式类名误判（如 `mathematics`）与真实公式类名（如 `mwe-math-element`）漏判，以及流式块累积重复/前缀处理。
+- 修复缓存 LRU 排序与原型属性命中、界面属性本地化缓存、划词 `bodyReady`/`readCache` 竞态及若干 DOM 收集/恢复边界问题。
+- 强化发布审计的注释剥离与危险 API 扫描；修复选项保存重试、缓存统计刷新、拖拽保护与样式清理等细节。
+
 ## [1.2.1] — 2026-12-18
 
 ### Added
@@ -266,6 +283,7 @@
 - 无痕模式不支持。
 - 已翻译页面再次翻译会先恢复再重译（幂等，但有重建开销）。
 
+[1.2.2]: https://github.com/xiaoeyv/Xlate-X/releases/tag/v1.2.2
 [1.2.1]: https://github.com/xiaoeyv/Xlate-X/releases/tag/v1.2.1
 [1.2.0]: https://github.com/xiaoeyv/Xlate-X/releases/tag/v1.2.0
 [1.1.0]: https://github.com/xiaoeyv/Xlate-X/releases/tag/v1.1.0
