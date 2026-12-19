@@ -89,11 +89,16 @@
   function languageTagCandidates(tag) {
     if (typeof tag !== 'string' || !tag.trim()) return [];
     const raw = tag.trim().replace(/_/g, '-');
-    const candidates = [raw, raw.toLowerCase(), raw.split('-')[0].toLowerCase()];
-    if (CLT.lang && typeof CLT.lang.toApiCode === 'function') {
-      const normalized = CLT.lang.toApiCode(raw);
-      if (normalized) candidates.push(normalized);
+    const lower = raw.toLowerCase();
+    const normalized =
+      CLT.lang && typeof CLT.lang.toApiCode === 'function' ? CLT.lang.toApiCode(raw) : null;
+    // zh-Hant 是独立的引擎标签：不能退回基础语言 zh，否则会把简体模型误当成繁体可用
+    if (normalized === 'zh-Hant') {
+      const traditional = [raw, lower, 'zh-Hant', 'zh-hant'];
+      return Array.from(new Set(traditional.filter(Boolean)));
     }
+    const candidates = [raw, lower, raw.split('-')[0].toLowerCase()];
+    if (normalized) candidates.push(normalized);
     return Array.from(new Set(candidates.filter(Boolean)));
   }
 
@@ -193,17 +198,55 @@
   function createChunkAccumulator(onDelta) {
     const emit = typeof onDelta === 'function' ? onDelta : () => {};
     let full = '';
+    let cumulative = false;
+    /** 与当前全量相同的块：先挂起，等后续块或流结束判断是累积重复还是增量重复 */
+    let pendingDuplicates = [];
+    const flushPending = () => {
+      if (!pendingDuplicates.length) return;
+      const duplicates = pendingDuplicates;
+      pendingDuplicates = [];
+      for (const duplicate of duplicates) {
+        full += duplicate;
+        emit(duplicate);
+      }
+    };
 
     return {
       push(chunk) {
         const text = typeof chunk === 'string' ? chunk : chunk === undefined || chunk === null ? '' : String(chunk);
-        if (!text || text === full) return;
+        if (!text) return;
+
+        if (pendingDuplicates.length) {
+          if (text === full) {
+            pendingDuplicates.push(text);
+            return;
+          }
+          if (text.length > full.length && text.startsWith(full)) {
+            // 后续块是累积文本的延伸 → 挂起的都是累积流里的重复全量，丢弃
+            pendingDuplicates = [];
+            cumulative = true;
+            const delta = text.slice(full.length);
+            full = text;
+            if (delta) emit(delta);
+            return;
+          }
+          // 后续块没有延伸累积文本 → 挂起的是增量流里的重复片段
+          flushPending();
+        }
 
         let delta = text;
-        if (full && text.startsWith(full)) {
+        if (!full) {
+          delta = text;
+        } else if (text.length > full.length && text.startsWith(full)) {
+          // 累积全量流：新块以已累积文本为前缀，只取增量部分
+          cumulative = true;
           delta = text.slice(full.length);
-        } else if (full.startsWith(text)) {
-          return; // 迟到的前缀块，忽略
+        } else if (cumulative && (text === full || full.startsWith(text))) {
+          // 已确认是累积流：重复块或迟到的前缀块忽略
+          return;
+        } else if (text === full) {
+          pendingDuplicates.push(text);
+          return;
         }
         if (!delta) return;
 
@@ -211,6 +254,7 @@
         emit(delta);
       },
       value() {
+        flushPending();
         return full;
       }
     };
@@ -265,16 +309,21 @@
         } finally {
           if (typeof reader.releaseLock === 'function') reader.releaseLock();
         }
+        accumulator.value();
         return;
       }
       if (stream) {
-        try {
+        const iterable =
+          typeof Symbol !== 'undefined' && Symbol.asyncIterator
+            ? typeof stream[Symbol.asyncIterator] === 'function'
+            : false;
+        if (iterable) {
+          // 真正的 async iterable：流中途抛错必须向上传播，不能吞掉后重复输出全文
           for await (const chunk of stream) {
             accumulator.push(chunk);
           }
+          accumulator.value();
           return;
-        } catch (err) {
-          // 不是 async iterable 时继续走降级
         }
       }
     }

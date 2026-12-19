@@ -327,6 +327,155 @@ input[type="checkbox"]:focus-visible {
   outline-offset: 2px;
 }
 
+input[type="checkbox"]:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* Synced range slider + editable numeric field */
+.range-control {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  max-width: 420px;
+  margin-top: 2px;
+}
+
+.range-slider {
+  appearance: none;
+  -webkit-appearance: none;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 22px;
+  margin: 0;
+  background: transparent;
+  cursor: pointer;
+  --range-progress: 50%;
+}
+
+.range-slider::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 999px;
+  background: linear-gradient(
+    to right,
+    var(--accent) 0%,
+    var(--accent) var(--range-progress),
+    var(--fill-secondary) var(--range-progress),
+    var(--fill-secondary) 100%
+  );
+}
+
+.range-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 20px;
+  height: 20px;
+  margin-top: -8px;
+  border: 0.5px solid var(--border);
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.18), 0 0 0 0.5px rgba(0, 0, 0, 0.04);
+  transition: transform 120ms ease, box-shadow 120ms ease;
+}
+
+.range-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.04);
+}
+
+.range-slider:active::-webkit-slider-thumb {
+  transform: scale(0.98);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.18);
+}
+
+.range-slider:focus-visible {
+  outline: none;
+}
+
+.range-slider:focus-visible::-webkit-slider-thumb {
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 28%, transparent), 0 1px 4px rgba(0, 0, 0, 0.18);
+}
+
+.range-slider::-moz-range-track {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--fill-secondary);
+}
+
+.range-slider::-moz-range-progress {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--accent);
+}
+
+.range-slider::-moz-range-thumb {
+  width: 20px;
+  height: 20px;
+  border: 0.5px solid var(--border);
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.18), 0 0 0 0.5px rgba(0, 0, 0, 0.04);
+  transition: transform 120ms ease, box-shadow 120ms ease;
+}
+
+.range-slider:focus-visible::-moz-range-thumb {
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 28%, transparent), 0 1px 4px rgba(0, 0, 0, 0.18);
+}
+
+.range-slider:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.range-number {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.number-input {
+  appearance: textfield;
+  -moz-appearance: textfield;
+  width: 78px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  color: var(--text-primary);
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+  text-align: right;
+  transition: border-color 140ms ease, box-shadow 140ms ease, opacity 140ms ease;
+}
+
+.number-input::-webkit-outer-spin-button,
+.number-input::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+.number-input:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--text-secondary) 35%, var(--border));
+}
+
+.number-input:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+.number-input:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.range-unit {
+  color: var(--text-secondary);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
 .note-top {
   margin: 0 0 12px;
 }
@@ -514,6 +663,8 @@ input[type="checkbox"]:focus-visible {
   background: var(--fill-secondary);
 }
 
+html { scroll-behavior: smooth; }
+
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
 
@@ -530,6 +681,12 @@ input[type="checkbox"]:focus-visible {
     transition: none;
   }
 
+  .range-slider::-webkit-slider-thumb,
+  .range-slider::-moz-range-thumb,
+  .number-input {
+    transition: none;
+  }
+
   .btn,
   .btn:active:not(:disabled) {
     transform: none;
@@ -540,8 +697,6 @@ input[type="checkbox"]:focus-visible {
     opacity: 0.8;
   }
 }
-
-html { scroll-behavior: smooth; }
 
 @media (prefers-reduced-transparency: reduce) {
   .section-nav,

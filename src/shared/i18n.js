@@ -37,7 +37,12 @@
       'ui.navEnvironment': 'Environment',
       'ui.inferenceRateLimit': 'Inference rate limit',
       'ui.pageBudget': 'Page translation segment limit',
-      'ui.pageBudgetHint': 'The default is 1,200 segments. The total character limit is 100 times the segment limit. Dynamic content uses the same segment limit. Changes apply to the next page translation.',
+      'ui.pageBudgetEnabled': 'Enable page translation segment limit',
+      'ui.pageBudgetEnabledHint': 'When disabled, page translation is not capped by segment or character budget (treated as unlimited). Changes apply to the next page translation.',
+      'ui.pageBudgetHint': 'The default is 1,200 segments when enabled. The total character limit is 100 times the segment limit. Dynamic content uses the same segment limit. Changes apply to the next page translation.',
+      'ui.tokensPerSecUnit': 'tokens/s',
+      'ui.tokensUnit': 'tokens',
+      'ui.segmentsUnit': 'segments',
       'ui.optionEnglish': 'English',
       'ui.optionChinese': '简体中文'
     },
@@ -74,7 +79,12 @@
       'ui.navEnvironment': '环境',
       'ui.inferenceRateLimit': '推理限流',
       'ui.pageBudget': '整页翻译段落上限',
-      'ui.pageBudgetHint': '默认 1,200 段。总字符上限为段落上限的 100 倍，动态内容使用相同的段落上限。下次整页翻译时生效。',
+      'ui.pageBudgetEnabled': '启用整页翻译段落上限',
+      'ui.pageBudgetEnabledHint': '关闭后不限制整页翻译的段落与字符预算（视为无上限）。下次整页翻译时生效。',
+      'ui.pageBudgetHint': '开启时默认 1,200 段。总字符上限为段落上限的 100 倍，动态内容使用相同的段落上限。下次整页翻译时生效。',
+      'ui.tokensPerSecUnit': '令牌/秒',
+      'ui.tokensUnit': '令牌',
+      'ui.segmentsUnit': '段',
       'ui.optionEnglish': 'English',
       'ui.optionChinese': '简体中文'
     }
@@ -223,6 +233,9 @@
     ['双语对照（保留原文 + 插入译文）', 'Bilingual (keep the original and insert the translation)'],
     ['处理动态新增内容', 'Translate dynamically added content'], ['翻译 iframe 内部内容', 'Translate content inside iframes'],
     ['推理限流', 'Inference rate limit'], ['启用推理限流', 'Enable inference rate limit'],
+    ['启用整页翻译段落上限', 'Enable page translation segment limit'],
+    ['关闭后不限制整页翻译的段落与字符预算（视为无上限）。下次整页翻译时生效。', 'When disabled, page translation is not capped by segment or character budget (treated as unlimited). Changes apply to the next page translation.'],
+    ['令牌/秒', 'tokens/s'],
     ['每秒补充令牌', 'Tokens replenished per second'], ['令牌桶容量（突发）', 'Token bucket capacity (burst)'],
     ['调试模式', 'Debug mode'], ['在本地控制台显示原始错误详情。', 'Show detailed errors in the local console.'],
     ['Phase 2 · 引擎', 'Phase 2 · Engine'], ['Phase 4 生效', 'enabled in Phase 4'],
@@ -248,11 +261,30 @@
   ];
 
   LEGACY_REPLACEMENTS.sort((a, b) => b[0].length - a[0].length);
+  // 同一原文出现多次时只有第一条可达（其余永远匹配不到）；保留先出现的行为并去掉死条目
+  {
+    const seen = new Set();
+    const unique = [];
+    for (const item of LEGACY_REPLACEMENTS) {
+      const key = item[0].trim().replace(/\s+/g, ' ');
+      if (seen.has(key)) continue;
+      seen.add(key);
+      unique.push(item);
+    }
+    LEGACY_REPLACEMENTS.length = 0;
+    LEGACY_REPLACEMENTS.push(...unique);
+  }
 
   const originalText = new WeakMap();
   const originalAttributes = new WeakMap();
   let observer = null;
-  let translating = false;
+  const OBSERVER_OPTIONS = {
+    childList: true,
+    subtree: true,
+    characterData: true,
+    attributes: true,
+    attributeFilter: ['title', 'aria-label']
+  };
 
   function translateDynamicText(value) {
     let result = value;
@@ -284,6 +316,7 @@
       [/(?:失败) (\d+) 段/g, (_, count) => `${count} segment${count === '1' ? '' : 's'} failed`],
       [/(?:待滚动) (\d+) 段/g, (_, count) => `${count} segment${count === '1' ? '' : 's'} pending scroll`],
       [/正在翻译 (\d+)\/(\d+) 段/g, 'Translating $1/$2 segments'],
+      [/ · 失败/g, ' · Failed'],
       [/ · (\d+)\/(\d+) 帧/g, ' · $1/$2 frames'],
       [/ · 另有 (\d+) 条旧版本缓存待清理/g, ' · $1 outdated cache entries to clear']
     ];
@@ -322,7 +355,6 @@
     const nodes = [];
     let node;
     while ((node = walker.nextNode())) nodes.push(node);
-    translating = true;
     for (const textNode of nodes) {
       if (textNode.parentElement && textNode.parentElement.closest('[data-i18n]')) continue;
       const entry = originalText.get(textNode);
@@ -336,22 +368,32 @@
     }
     const elements = root.querySelectorAll ? root.querySelectorAll('[title],[aria-label]') : [];
     for (const element of elements) {
+      const ownSpec = element.hasAttribute('data-i18n-attr')
+        ? String(element.getAttribute('data-i18n-attr') || '').split(':')[0].trim()
+        : '';
       for (const attribute of ['title', 'aria-label']) {
-        if (!element.hasAttribute(attribute) || element.hasAttribute('data-i18n-attr')) continue;
+        // data-i18n-attr 只托管它声明的那个属性，其他动态属性仍要走 legacy 翻译
+        if (!element.hasAttribute(attribute) || attribute === ownSpec) continue;
+        const current = element.getAttribute(attribute);
         let values = originalAttributes.get(element);
         if (!values) {
-          values = {};
+          values = Object.create(null);
           originalAttributes.set(element, values);
         }
-        if (!Object.prototype.hasOwnProperty.call(values, attribute)) values[attribute] = element.getAttribute(attribute);
-        const original = values[attribute];
-        const translated = language === 'en' ? replaceLegacyText(original, language) : original;
-        if (element.getAttribute(attribute) !== translated) {
-          element.setAttribute(attribute, translated);
+        const entry = values[attribute];
+        // 和文本节点一样按「当前值是否仍是上次译文」判断原文是否被页面更新
+        const base = entry && current === entry.translated ? entry.original : current;
+        if (!entry || current !== entry.translated) {
+          values[attribute] = { original: base, translated: current };
+        }
+        const next = language === 'en' ? replaceLegacyText(base, language) : base;
+        const state = values[attribute];
+        state.translated = next;
+        if (element.getAttribute(attribute) !== next) {
+          element.setAttribute(attribute, next);
         }
       }
     }
-    translating = false;
   }
 
   function isChineseUser() {
@@ -386,15 +428,16 @@
     translateLegacy(root || document, lang);
     if (!observer && typeof MutationObserver === 'function' && root === document) {
       observer = new MutationObserver(() => {
-        if (!translating) translateLegacy(document, CLT.currentLanguage);
+        if (!observer) return;
+        // 翻译自身会改 textContent / 属性；先断开再全量翻译，避免二次全 DOM 扫描
+        observer.disconnect();
+        try {
+          translateLegacy(document, CLT.currentLanguage);
+        } finally {
+          if (observer) observer.observe(document.body || document.documentElement, OBSERVER_OPTIONS);
+        }
       });
-      observer.observe(document.body || document.documentElement, {
-        childList: true,
-        subtree: true,
-        characterData: true,
-        attributes: true,
-        attributeFilter: ['title', 'aria-label']
-      });
+      observer.observe(document.body || document.documentElement, OBSERVER_OPTIONS);
     }
   }
 

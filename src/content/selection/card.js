@@ -351,7 +351,7 @@
 
       this.host = host;
       this.root = root;
-      this.parts = { card, source, status, statusText, body, foot, meta, copyBtn, actionBtn };
+      this.parts = { card, source, status, statusText, body, foot, meta, copyBtn, actionBtn, closeBtn: close };
       this.actionHandler = null;
     }
 
@@ -473,7 +473,11 @@
 
     render() {
       if (!this.parts) return;
-      const { status, body, copyBtn, actionBtn } = this.parts;
+      const { status, body, copyBtn, actionBtn, card, closeBtn } = this.parts;
+
+      // 静态无障碍标签跟随当前界面语言刷新
+      if (card) card.setAttribute('aria-label', uiText('划词翻译'));
+      if (closeBtn) closeBtn.setAttribute('aria-label', uiText('关闭'));
 
       this.setHidden(status, this.state !== 'loading');
       this.setHidden(body, this.state === 'loading');
@@ -522,7 +526,8 @@
       if (!this.translation) return;
       const ok = await copyText(this.translation);
 
-      const btn = this.parts.copyBtn;
+      const btn = this.parts && this.parts.copyBtn;
+      if (!btn) return;
       btn.textContent = uiText(ok ? '已复制' : '复制失败');
       btn.dataset.tone = ok ? 'ok' : '';
       btn.title = ok ? '' : uiText('剪贴板不可用，请手动选中译文复制');

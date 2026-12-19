@@ -141,7 +141,11 @@
         cursor.continue();
       };
 
-      tx.oncomplete = () => resolve(out);
+      tx.oncomplete = () => {
+        // pickEvictions 依赖 lastUsedAt 升序做 LRU；主键游标顺序是哈希，必须显式排序
+        out.sort((a, b) => (a.lastUsedAt || 0) - (b.lastUsedAt || 0));
+        resolve(out);
+      };
       tx.onerror = () => reject(tx.error || new Error('scan failed'));
       tx.onabort = () => reject(tx.error || new Error('scan aborted'));
     });

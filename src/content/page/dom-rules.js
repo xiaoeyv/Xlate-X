@@ -36,10 +36,35 @@
     '[data-clt]',
     '[popover]',
     '[role="tooltip"]',
-    // 公式容器：i 标志同时覆盖 .math / .MathJax / .katex 及其变体
-    '[class*="math" i]',
-    '.katex'
+    // 公式容器：按 class 中的独立词段匹配，覆盖 .math / math-display / mwe-math-element /
+    // MathJax / katex 变体，同时避免 "mathematics"/"aftermath" 这类普通类名被误杀
+    '.math',
+    '.MathJax',
+    '.katex',
+    '[class~="math" i]',
+    '[class^="math-" i]',
+    '[class*=" math-" i]',
+    '[class^="math_" i]',
+    '[class*=" math_" i]',
+    '[class*="-math-" i]',
+    '[class*="_math_" i]',
+    '[class*="-math_" i]',
+    '[class$="-math" i]',
+    '[class*="mathjax" i]',
+    '[class*="katex" i]'
   ].join(',');
+
+  /** 公式类名：math/mathml 是独立 token 或位于 -/_ 分隔的词段，MathJax/katex 为前缀变体 */
+  function hasMathClass(className) {
+    if (typeof className !== 'string' || !className) return false;
+    const tokens = className.split(/\s+/).filter(Boolean);
+    return tokens.some((token) =>
+      token
+        .split(/[-_]/)
+        .filter(Boolean)
+        .some((part) => /^(math|mathml)$/i.test(part) || /^mathjax/i.test(part) || /^katex/i.test(part))
+    );
+  }
 
   const URL_LIKE = /^(https?:\/\/|ftp:\/\/|www\.)\S+$/i;
   const EMAIL_LIKE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
@@ -440,8 +465,6 @@
         for (let i = 0; i < shadowChildren.length; i += 1) walk(shadowChildren[i], enabled);
         return;
       }
-      // 与 harvester 保持一致：open shadow root 内的正文也算这个块的文本
-      if (node.shadowRoot) walk(node.shadowRoot, enabled);
       if (node.nodeType !== 1) return;
       if (node.tagName === 'BR') {
         if (enabled) out += '\n';
@@ -458,6 +481,7 @@
         if (isTranslateOptOutSkip(skip) && hasTranslateOverride(node)) {
           const overridden = node.childNodes || [];
           for (let i = 0; i < overridden.length; i += 1) walk(overridden[i], false);
+          if (node.shadowRoot) walk(node.shadowRoot, false);
         }
         return;
       }
@@ -466,6 +490,9 @@
       const nextEnabled = intent === 'yes' ? true : intent === 'no' ? false : enabled;
       const children = node.childNodes || [];
       for (let i = 0; i < children.length; i += 1) walk(children[i], nextEnabled);
+      // 与 harvester 保持一致：open shadow root 内的正文也算这个块的文本；
+      // 必须在跳过规则之后遍历，隐藏/translate=no 宿主的 shadow 内容不能混进来
+      if (node.shadowRoot) walk(node.shadowRoot, nextEnabled);
     };
 
     walk(element, true);
@@ -562,7 +589,7 @@
     if (element.hasAttribute && element.hasAttribute('popover')) return false;
     if (element.getAttribute && element.getAttribute('aria-hidden') === 'true') return false;
     if (className && SKIP_CLASS_RE.test(className)) return false;
-    if (className && /math|katex/i.test(className)) return false;
+    if (hasMathClass(className)) return false;
     return true;
   }
 
@@ -663,7 +690,7 @@
     if (source.length <= limit) return source ? [source] : [];
 
     // 换行本身也是天然断点（来自 <br>），但不能把译文切碎到丢失语义
-    const sentences = source.split(/(?<=[.!?。！？；;\n])\s+/);
+    const sentences = source.split(/(?<=[.!?。！？；;])\s+|\n+/);
     const parts = [];
     let buffer = '';
 
@@ -966,7 +993,7 @@
         const childTag = String(child.tagName || '').toUpperCase();
         if (SKIP_TAGS.has(childTag)) return true;
         const className = typeof child.className === 'string' ? child.className : '';
-        if (/math|katex/i.test(className)) return true;
+        if (hasMathClass(className)) return true;
         stack.push(child.childNodes || []);
       }
     }
@@ -992,7 +1019,7 @@
     const attrs = shouldSkipAttributes(element);
     if (attrs) return attrs;
     const className = typeof element.className === 'string' ? element.className : '';
-    if (className && /math|katex/i.test(className)) return 'math-class';
+    if (hasMathClass(className)) return 'math-class';
     return null;
   }
 

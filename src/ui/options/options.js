@@ -30,6 +30,8 @@
     autoPrompt: $('auto-prompt'),
     autoPromptNote: $('auto-prompt-note'),
     dynamic: $('dynamic-content'),
+    pageBudgetEnabled: $('page-budget-enabled'),
+    pageBudgetSlider: $('page-budget-slider'),
     pageBudget: $('page-budget'),
     translateIframes: $('translate-iframes'),
     debug: $('debug'),
@@ -52,7 +54,9 @@
     cacheEnabled: $('cache-enabled'),
     cacheMax: $('cache-max'),
     rateLimitEnabled: $('rate-limit-enabled'),
+    rateLimitRefillSlider: $('rate-limit-refill-slider'),
     rateLimitRefill: $('rate-limit-refill'),
+    rateLimitCapacitySlider: $('rate-limit-capacity-slider'),
     rateLimitCapacity: $('rate-limit-capacity'),
     clearCache: $('btn-clear-cache'),
     batchPanel: $('batch-download'),
@@ -62,6 +66,100 @@
     batchProgressBar: $('batch-progress-bar'),
     batchNote: $('batch-note')
   };
+
+  const RANGE_CONTROLS = [
+    {
+      settingKey: 'pageBudgetUnits',
+      number: ui.pageBudget,
+      slider: ui.pageBudgetSlider,
+      options: CLT.LIMITS.PAGE_BUDGET_UNIT_OPTIONS,
+      fallback: CLT.DEFAULT_SETTINGS.pageBudgetUnits
+    },
+    {
+      settingKey: 'rateLimitRefill',
+      number: ui.rateLimitRefill,
+      slider: ui.rateLimitRefillSlider,
+      options: CLT.LIMITS.ENGINE_BUCKET_REFILL_OPTIONS,
+      fallback: CLT.DEFAULT_SETTINGS.rateLimitRefill
+    },
+    {
+      settingKey: 'rateLimitCapacity',
+      number: ui.rateLimitCapacity,
+      slider: ui.rateLimitCapacitySlider,
+      options: CLT.LIMITS.ENGINE_BUCKET_CAPACITY_OPTIONS,
+      fallback: CLT.DEFAULT_SETTINGS.rateLimitCapacity
+    }
+  ];
+
+  function rangeBounds(spec) {
+    return {
+      min: Math.min(...spec.options),
+      max: Math.max(...spec.options)
+    };
+  }
+
+  function updateRangeFill(spec) {
+    if (!spec.slider || !spec.slider.style || typeof spec.slider.style.setProperty !== 'function') return;
+    const { min, max } = rangeBounds(spec);
+    const raw = Number(spec.slider.value);
+    const value = Number.isFinite(raw) ? Math.min(max, Math.max(min, raw)) : min;
+    const percent = max > min ? ((value - min) / (max - min)) * 100 : 0;
+    spec.slider.style.setProperty('--range-progress', `${percent}%`);
+  }
+
+  function normalizeRangeValue(spec, raw) {
+    const { min, max } = rangeBounds(spec);
+    const numeric = typeof raw === 'number' ? raw : Number(raw);
+    if (!Number.isFinite(numeric)) return spec.fallback;
+    return Math.min(max, Math.max(min, Math.round(numeric)));
+  }
+
+  function setRangeControlValue(spec, raw) {
+    const value = normalizeRangeValue(spec, raw);
+    if (spec.number) spec.number.value = String(value);
+    if (spec.slider) {
+      spec.slider.value = String(value);
+      updateRangeFill(spec);
+    }
+  }
+
+  function configureRangeControls() {
+    for (const spec of RANGE_CONTROLS) {
+      const { min, max } = rangeBounds(spec);
+      for (const node of [spec.number, spec.slider]) {
+        if (!node || typeof node.setAttribute !== 'function') continue;
+        node.setAttribute('min', String(min));
+        node.setAttribute('max', String(max));
+        node.setAttribute('step', '1');
+      }
+      setRangeControlValue(spec, spec.fallback);
+    }
+  }
+
+  function onRangeSliderInput(spec) {
+    setRangeControlValue(spec, spec.slider ? spec.slider.value : spec.fallback);
+    schedulePersist();
+  }
+
+  function onRangeNumberInput(spec) {
+    if (!spec.number) return;
+    const raw = spec.number.value.trim();
+    if (!raw) return;
+    const numeric = Number(raw);
+    if (!Number.isFinite(numeric)) return;
+    const { min, max } = rangeBounds(spec);
+    if (spec.slider) {
+      spec.slider.value = String(Math.min(max, Math.max(min, Math.round(numeric))));
+      updateRangeFill(spec);
+    }
+    if (Number.isInteger(numeric) && numeric >= min && numeric <= max) schedulePersist();
+  }
+
+  function onRangeNumberCommit(spec) {
+    if (!spec.number) return;
+    setRangeControlValue(spec, spec.number.value);
+    schedulePersist();
+  }
 
   const send = (type, payload) =>
     CLT.messages.sendRequest((message) => chrome.runtime.sendMessage(message), type, payload);
@@ -100,6 +198,7 @@
 
   let saveTimer = null;
   let flashTimer = null;
+  let pairRequestSeq = 0;
 
   /* ---------- 通用 UI ---------- */
 
@@ -142,12 +241,12 @@
   function renderStats() {
     const stats = CLT.engine.stats();
     const queue = stats.queue || {};
-    const tokens =
-      queue.rateLimitEnabled === false
-        ? ' · 限流关闭'
-        : typeof queue.tokens === 'number' && queue.capacity
-          ? ` · 令牌 ${queue.tokens}/${queue.capacity}（${queue.refillPerSec}/s）`
-          : '';
+    let tokens = '';
+    if (queue.rateLimitEnabled === false) {
+      tokens = ' · 限流关闭';
+    } else if (typeof queue.tokens === 'number' && queue.capacity) {
+      tokens = ` · 令牌 ${queue.tokens}/${queue.capacity}（${queue.refillPerSec}/s）`;
+    }
     const dedupe = queue.dedupeHits ? ` · 去重 ${queue.dedupeHits}` : '';
     ui.engineStats.textContent = `engine: ${stats.poolSize} 个实例 · 队列 ${queue.pending || 0} 待处理${tokens}${dedupe} · 已创建 ${stats.created} / 已释放 ${stats.destroyed}`;
   }
@@ -260,35 +359,23 @@
       ui.cacheMax.appendChild(option);
     }
 
-    for (const value of CLT.LIMITS.PAGE_BUDGET_UNIT_OPTIONS) {
-      const option = document.createElement('option');
-      option.value = String(value);
-      option.textContent = value.toLocaleString('en-US');
-      ui.pageBudget.appendChild(option);
-    }
-
-    for (const value of CLT.LIMITS.ENGINE_BUCKET_REFILL_OPTIONS) {
-      const option = document.createElement('option');
-      option.value = String(value);
-      const isDefault = value === CLT.LIMITS.ENGINE_BUCKET_REFILL;
-      option.textContent = `${value} 令牌/秒（约 ${value * CLT.LIMITS.ENGINE_COST_CHARS} 字符/秒${isDefault ? '，默认' : ''}）`;
-      ui.rateLimitRefill.appendChild(option);
-    }
-
-    for (const value of CLT.LIMITS.ENGINE_BUCKET_CAPACITY_OPTIONS) {
-      const option = document.createElement('option');
-      option.value = String(value);
-      const isDefault = value === CLT.LIMITS.ENGINE_BUCKET_CAPACITY;
-      option.textContent = `${value} 令牌（约 ${value * CLT.LIMITS.ENGINE_COST_CHARS} 字符${isDefault ? '，默认' : ''}）`;
-      ui.rateLimitCapacity.appendChild(option);
-    }
+    configureRangeControls();
   }
 
   function syncRateLimitControls() {
     if (!ui.rateLimitEnabled) return;
     const disabled = !ui.rateLimitEnabled.checked;
+    if (ui.rateLimitRefillSlider) ui.rateLimitRefillSlider.disabled = disabled;
     if (ui.rateLimitRefill) ui.rateLimitRefill.disabled = disabled;
+    if (ui.rateLimitCapacitySlider) ui.rateLimitCapacitySlider.disabled = disabled;
     if (ui.rateLimitCapacity) ui.rateLimitCapacity.disabled = disabled;
+  }
+
+  function syncPageBudgetControls() {
+    if (!ui.pageBudgetEnabled) return;
+    const disabled = !ui.pageBudgetEnabled.checked;
+    if (ui.pageBudgetSlider) ui.pageBudgetSlider.disabled = disabled;
+    if (ui.pageBudget) ui.pageBudget.disabled = disabled;
   }
 
   function applyRateLimitToEngine(settings) {
@@ -314,8 +401,12 @@
       : CLT.DEFAULT_SETTINGS.defaultMode;
 
     ui.dynamic.checked = !!settings.dynamicContent;
-    ui.pageBudget.value = String(CLT.LIMITS.PAGE_BUDGET_UNIT_OPTIONS.includes(settings.pageBudgetUnits)
-      ? settings.pageBudgetUnits : CLT.DEFAULT_SETTINGS.pageBudgetUnits);
+    for (const spec of RANGE_CONTROLS) {
+      const raw = settings[spec.settingKey];
+      setRangeControlValue(spec, raw === undefined || raw === null ? spec.fallback : raw);
+    }
+    ui.pageBudgetEnabled.checked = settings.pageBudgetEnabled !== false;
+    syncPageBudgetControls();
     ui.translateIframes.checked = settings.translateIframes === true;
     ui.autoPrompt.checked = settings.autoPrompt === true;
     ui.debug.checked = !!settings.debug;
@@ -323,16 +414,6 @@
     ui.cacheMax.value = String(settings.cacheMaxEntries || CLT.DEFAULT_SETTINGS.cacheMaxEntries);
 
     ui.rateLimitEnabled.checked = settings.rateLimitEnabled !== false;
-    const refillOptions = CLT.LIMITS.ENGINE_BUCKET_REFILL_OPTIONS;
-    const capacityOptions = CLT.LIMITS.ENGINE_BUCKET_CAPACITY_OPTIONS;
-    const refillValue = Number(settings.rateLimitRefill);
-    const capacityValue = Number(settings.rateLimitCapacity);
-    ui.rateLimitRefill.value = String(
-      refillOptions.includes(refillValue) ? refillValue : CLT.DEFAULT_SETTINGS.rateLimitRefill
-    );
-    ui.rateLimitCapacity.value = String(
-      capacityOptions.includes(capacityValue) ? capacityValue : CLT.DEFAULT_SETTINGS.rateLimitCapacity
-    );
     syncRateLimitControls();
     applyRateLimitToEngine(settings);
 
@@ -350,6 +431,7 @@
       defaultMode: ui.defaultMode.value,
       autoPrompt: ui.autoPrompt.checked,
       dynamicContent: ui.dynamic.checked,
+      pageBudgetEnabled: ui.pageBudgetEnabled.checked,
       pageBudgetUnits: Number(ui.pageBudget.value),
       translateIframes: ui.translateIframes.checked,
       cacheEnabled: ui.cacheEnabled.checked,
@@ -376,6 +458,8 @@
     applyRateLimitToEngine(ctx.settings);
     renderStats();
     showToast('已保存');
+    // 缓存面板的开关/上限依赖刚保存的值：保存完成后再刷新，不阻塞保存提示
+    refreshCache().catch(() => {});
   }
 
   function schedulePersist() {
@@ -425,8 +509,11 @@
   }
 
   async function refreshPair() {
+    const seq = (pairRequestSeq += 1);
     const pair = currentModelPair();
     const res = await CLT.engine.availability(pair);
+    // 快速切换语言对时，只接受最后一次请求的结果
+    if (seq !== pairRequestSeq) return;
 
     if (!res.ok) {
       setBadge(ui.pairStatus, 'unavailable');
@@ -627,10 +714,11 @@
     ui.batchBtn.textContent = '下载中…';
     setBatchProgress(0);
 
-    const total = ctx.batchModels.length;
+    const models = ctx.batchModels.slice();
+    const total = models.length;
     const loaded = new Array(total).fill(0);
-    const labelOf = (index) => CLT.missingModelLabel(ctx.batchModels[index]);
-    const itemOf = (index) => ctx.batchItems.get(CLT.missingModelKey(ctx.batchModels[index]));
+    const labelOf = (index) => CLT.missingModelLabel(models[index]);
+    const itemOf = (index) => ctx.batchItems.get(CLT.missingModelKey(models[index]));
     const updateProgress = () =>
       setBatchProgress(loaded.reduce((sum, value) => sum + value, 0) / total);
 
@@ -644,7 +732,7 @@
     ui.batchNote.textContent = `正在准备 ${total} 个模型…`;
 
     // 关键：这个 map 必须在同一个同步任务里跑完，不能夹任何 await
-    const pending = ctx.batchModels.map((model, index) =>
+    const pending = models.map((model, index) =>
       primeOne(model, (value) => {
         loaded[index] = Math.min(1, Math.max(0, Number(value) || 0));
         updateProgress();
@@ -654,6 +742,7 @@
     let done = 0;
     let failed = 0;
     const failures = [];
+    const failedModels = [];
 
     const succeed = (index) => {
       done += 1;
@@ -666,6 +755,7 @@
     };
     const failItem = (index, err) => {
       failed += 1;
+      failedModels.push(models[index]);
       const reason = readableError(err);
       failures.push(`${labelOf(index)}：${reason}`);
       const item = itemOf(index);
@@ -688,7 +778,9 @@
 
     updateProgress();
     ctx.batchBusy = false;
-    ui.batchBtn.disabled = false;
+    // 只保留下载失败的模型，下次点击「重新下载失败项」不再重复处理已成功的条目
+    if (failedModels.length) ctx.batchModels = failedModels;
+    ui.batchBtn.disabled = failed === 0;
     ui.batchBtn.textContent = failed ? '重新下载失败项' : '已全部下载';
     ui.batchNote.textContent = failures.length
       ? `已完成 ${done}/${total}，失败：${failures.join('；')}。进度也可在下方「语言模型」面板查看。`
@@ -748,10 +840,11 @@
       clearCache();
     });
 
-    // 缓存面板的副作用：开关/上限变化后要刷新统计（持久化由上面的统一绑定负责）
-    for (const node of [ui.cacheEnabled, ui.cacheMax]) {
-      node.addEventListener('change', async () => {
-        await refreshCache();
+    // 缓存开关/上限的统计刷新由 persist() 在保存成功后统一触发，避免读到旧设置
+
+    if (ui.pageBudgetEnabled) {
+      ui.pageBudgetEnabled.addEventListener('change', () => {
+        syncPageBudgetControls();
       });
     }
 
@@ -759,6 +852,15 @@
       ui.rateLimitEnabled.addEventListener('change', () => {
         syncRateLimitControls();
       });
+    }
+
+    for (const spec of RANGE_CONTROLS) {
+      if (spec.slider) spec.slider.addEventListener('input', () => onRangeSliderInput(spec));
+      if (spec.number) {
+        spec.number.addEventListener('input', () => onRangeNumberInput(spec));
+        spec.number.addEventListener('change', () => onRangeNumberCommit(spec));
+        spec.number.addEventListener('blur', () => onRangeNumberCommit(spec));
+      }
     }
   }
 
@@ -788,6 +890,12 @@
       ui.autoPrompt.checked = false;
       ui.autoPromptNote.textContent =
         '授权已失效（可能在 chrome://extensions 里被撤销），请重新勾选并允许访问站点。';
+      // 同步写回 false，避免之后在扩展页外重新授权时自动提示悄悄变成开启
+      send(MSG_TYPES.SETTINGS_SET, { autoPrompt: false })
+        .then((res) => {
+          if (res.ok && res.data && res.data.settings) ctx.settings = res.data.settings;
+        })
+        .catch(() => {});
       return;
     }
     ui.autoPromptNote.textContent = AUTO_PROMPT_ON_NOTE;
@@ -849,11 +957,15 @@
   const MODEL_ONLY = new Set([ui.modelSource, ui.modelTarget]);
   /** 自动提示开关要等权限申请结果，自己负责保存，不能被通用绑定抢先写进 true */
   const PERMISSION_ONLY = new Set([ui.autoPrompt]);
+  /** 三组滑杆 + 数字输入由 setupModelPanel 内的同步逻辑负责持久化与夹紧 */
+  const RANGE_ONLY = new Set(
+    RANGE_CONTROLS.flatMap((spec) => [spec.number, spec.slider]).filter(Boolean)
+  );
 
   function bindPersistControls() {
     for (const node of Object.values(ui)) {
       if (!node || typeof node.addEventListener !== 'function') continue;
-      if (MODEL_ONLY.has(node) || PERMISSION_ONLY.has(node)) continue;
+      if (MODEL_ONLY.has(node) || PERMISSION_ONLY.has(node) || RANGE_ONLY.has(node)) continue;
 
       const tag = String(node.tagName || '').toUpperCase();
       if (tag !== 'SELECT' && tag !== 'INPUT') continue;

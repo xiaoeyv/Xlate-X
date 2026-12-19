@@ -80,7 +80,7 @@
    * @returns {Promise<{ok:boolean, hits:Object<string,string>, disabled:boolean, error?:object}>}
    */
   async function getMany(src, tgt, texts) {
-    const hits = {};
+    const hits = Object.create(null);
     const batches = packTexts(texts);
     if (!batches.length) return { ok: true, hits, disabled: false };
 

@@ -98,6 +98,13 @@
   /** 假名 / 谚文：用来把「汉字共享」的 zh 与 ja、以及韩文区分开 */
   const KANA_RE = /[\u3040-\u30ff\u31f0-\u31ff]/;
   const HANGUL_RE = /[\u1100-\u11ff\u3130-\u318f\uac00-\ud7af]/;
+  /** 多种受支持语言共用同一文字：不能只靠文字占比判定「已是目标语言」 */
+  const AMBIGUOUS_TARGET_FAMILIES = new Set(['ru', 'uk', 'hi', 'mr']);
+
+  function countMatches(text, pattern) {
+    const global = new RegExp(pattern.source, 'g');
+    return (text.match(global) || []).length;
+  }
 
   /**
    * 目标文字占比达到该比例即认为"这段已经是目标语言"
@@ -132,11 +139,16 @@
    * 局限：不区分简繁——目标 `zh` 时繁体段落也会被判定为"已是目标语言"。
    * 这是刻意的：宁可保留一段繁体，也不要让模型把中文重写一遍。
    */
-  function looksLikeTarget(text, target) {
+  function looksLikeTarget(text, target, contextLang) {
     const api = toApiCode(target);
     if (!api) return false;
 
     const family = api.split('-')[0].toLowerCase();
+    // 西里尔（ru/uk/bg）与天城文（hi/mr）被多种语言共用：
+    // 只有上下文明确声明了目标语言时才信任文字占比，否则交给检测模型判断。
+    if (AMBIGUOUS_TARGET_FAMILIES.has(family)) {
+      if (!contextLang || !isSameLanguage(contextLang, target)) return false;
+    }
     const pattern = TARGET_SCRIPT[family];
     if (!pattern) return false;
 
@@ -147,7 +159,7 @@
     const compact = value.replace(/\s+/g, '');
     if (!compact) return false;
 
-    const hits = (compact.match(pattern) || []).length;
+    const hits = countMatches(compact, pattern);
     return hits / compact.length >= TARGET_SCRIPT_RATIO;
   }
 
@@ -169,7 +181,7 @@
     { pattern: /[\u0590-\u05ff]/g, lang: 'he' },
     { pattern: /[\u0600-\u06ff]/g, lang: 'ar' },
     { pattern: /[\u0e00-\u0e7f]/g, lang: 'th' },
-    { pattern: /[\u0900-\u097f]/g, lang: 'hi' },
+    // 天城文同时用于 hi 与受支持的 mr，无法靠字符区分，交给检测模型
     { pattern: /[\u0980-\u09ff]/g, lang: 'bn' },
     { pattern: /[\u0b80-\u0bff]/g, lang: 'ta' },
     { pattern: /[\u0c00-\u0c7f]/g, lang: 'te' },
@@ -189,13 +201,18 @@
     const value = typeof text === 'string' ? text : '';
     if (!value.trim()) return null;
 
-    if (KANA_RE.test(value)) return 'ja';
-    if (HANGUL_RE.test(value)) return 'ko';
-
     const visible = value.replace(/\s+/g, '');
     if (!visible) return null;
 
-    const han = (visible.match(HAN) || []).length;
+    const kana = countMatches(visible, KANA_RE);
+    const hangul = countMatches(visible, HANGUL_RE);
+    const han = countMatches(visible, HAN);
+
+    // 假名/谚文必须占据足够比例才算日/韩文：不能因为英文里引用一个「の」就判成日文；
+    // 同时把汉字计入占比，避免汉字较多的日文（如「東京都知事選挙の結果発表」）被误判成中文。
+    if (kana > 0 && (kana + han) / visible.length >= SCRIPT_MIN_RATIO) return 'ja';
+    if (hangul > 0 && (hangul + han) / visible.length >= SCRIPT_MIN_RATIO) return 'ko';
+
     if (han / visible.length >= SCRIPT_MIN_RATIO) return 'zh';
 
     for (const item of UNIQUE_SCRIPTS) {

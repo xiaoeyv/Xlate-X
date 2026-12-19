@@ -183,9 +183,16 @@
         return;
       }
       const requestedMode = message.payload?.mode;
+      const budgetEnabled = settings.pageBudgetEnabled !== false;
       const budgetUnits = CLT.LIMITS.PAGE_BUDGET_UNIT_OPTIONS.includes(settings.pageBudgetUnits)
         ? settings.pageBudgetUnits
         : CLT.DEFAULT_SETTINGS.pageBudgetUnits;
+      const unlimitedBudget = CLT.LIMITS.PAGE_BUDGET_UNLIMITED;
+      const maxUnits = budgetEnabled ? budgetUnits : unlimitedBudget;
+      const maxChars = budgetEnabled
+        ? budgetUnits * CLT.LIMITS.PAGE_CHARS_PER_BUDGET_UNIT
+        : unlimitedBudget;
+      const maxDynamicUnits = budgetEnabled ? budgetUnits : unlimitedBudget;
       forwardPayload = {
         src,
         tgt,
@@ -196,9 +203,9 @@
           ? requestedMode
           : settings.defaultMode || CLT.DEFAULT_SETTINGS.defaultMode,
         restart: message.payload?.restart === true,
-        maxUnits: budgetUnits,
-        maxChars: budgetUnits * CLT.LIMITS.PAGE_CHARS_PER_BUDGET_UNIT,
-        maxDynamicUnits: budgetUnits,
+        maxUnits,
+        maxChars,
+        maxDynamicUnits,
         rateLimitEnabled: settings.rateLimitEnabled !== false,
         rateLimitRefill: Number.isInteger(settings.rateLimitRefill)
           ? settings.rateLimitRefill
@@ -262,25 +269,26 @@
       );
     }
 
-    const results = [];
-    for (const frame of availability.frames) {
-      try {
-        const csRequest = CLT.messages.createRequest(message.type, forwardPayload, frame.frameId);
-        const csResponse = await CLT.bg.sendToTab(tabId, csRequest, { frameId: frame.frameId });
-        results.push({ frameId: frame.frameId, response: csResponse });
-      } catch (err) {
-        results.push({
-          frameId: frame.frameId,
-          response: CLT.messages.createErrorResponse(
-            message.id,
-            ERROR_CODES.INTERNAL,
-            null,
-            true,
-            String(err)
-          )
-        });
-      }
-    }
+    const results = await Promise.all(
+      availability.frames.map(async (frame) => {
+        try {
+          const csRequest = CLT.messages.createRequest(message.type, forwardPayload, frame.frameId);
+          const csResponse = await CLT.bg.sendToTab(tabId, csRequest, { frameId: frame.frameId });
+          return { frameId: frame.frameId, response: csResponse };
+        } catch (err) {
+          return {
+            frameId: frame.frameId,
+            response: CLT.messages.createErrorResponse(
+              message.id,
+              ERROR_CODES.INTERNAL,
+              null,
+              true,
+              String(err)
+            )
+          };
+        }
+      })
+    );
 
     if (
       !useIframes ||
@@ -304,12 +312,12 @@
 
     const succeeded = results.filter((item) => item.response && item.response.ok === true);
     const top = results.find((item) => item.frameId === 0);
-    const principal =
-      top && top.response && top.response.ok === true
-        ? top.response.data
-        : succeeded.length
-          ? succeeded[0].response.data
-          : null;
+    let principal = null;
+    if (top && top.response && top.response.ok === true) {
+      principal = top.response.data;
+    } else if (succeeded.length) {
+      principal = succeeded[0].response.data;
+    }
 
     if (!succeeded.length) {
       const first = top && top.response ? top.response : results[0] && results[0].response;
@@ -384,6 +392,13 @@
   async function dispatch(message, sender, sendResponse) {
     switch (message.type) {
       case MSG_TYPES.SETTINGS_GET: {
+        if (!isExtensionPage(sender)) {
+          safeSend(
+            sendResponse,
+            CLT.messages.createErrorResponse(message.id, ERROR_CODES.BAD_REQUEST, '该操作仅允许扩展页面发起')
+          );
+          return;
+        }
         const settings = await CLT.bg.getSettings();
         safeSend(sendResponse, CLT.messages.createSuccessResponse(message.id, settings));
         return;
@@ -441,6 +456,13 @@
       }
 
       case MSG_TYPES.CACHE_STATS: {
+        if (!isExtensionPage(sender)) {
+          safeSend(
+            sendResponse,
+            CLT.messages.createErrorResponse(message.id, ERROR_CODES.BAD_REQUEST, '该操作仅允许扩展页面发起')
+          );
+          return;
+        }
         const settings = await CLT.bg.getSettings();
         CLT.bg.cache.configure({ maxEntries: settings.cacheMaxEntries });
         const data = await CLT.bg.cache.stats();
@@ -452,6 +474,13 @@
       }
 
       case MSG_TYPES.CACHE_CLEAR: {
+        if (!isExtensionPage(sender)) {
+          safeSend(
+            sendResponse,
+            CLT.messages.createErrorResponse(message.id, ERROR_CODES.BAD_REQUEST, '该操作仅允许扩展页面发起')
+          );
+          return;
+        }
         const data = await CLT.bg.cache.clear();
         safeSend(sendResponse, CLT.messages.createSuccessResponse(message.id, data));
         return;

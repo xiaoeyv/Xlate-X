@@ -228,7 +228,17 @@ check(
 );
 check('目标语言是拉丁文时不做文字启发', lang.looksLikeTarget('中文段落', 'en') === false);
 check('日文假名命中 ja', lang.looksLikeTarget('こんにちは世界', 'ja') === true);
-check('西里尔字母命中 ru', lang.looksLikeTarget('Привет мир', 'ru') === true);
+check('西里尔字母不靠文字占比判目标语言（ru/uk 共用西里尔）', lang.looksLikeTarget('Привет мир', 'ru') === false);
+check('上下文声明目标语言时，俄语文本仍可判定已是目标语言',
+  lang.looksLikeTarget('Привет мир', 'ru', 'ru-RU') === true);
+check('页面声明乌克兰语时，俄语目标不把西里尔文本误判成目标语言',
+  lang.looksLikeTarget('Привіт, це український текст.', 'ru', 'uk') === false);
+check('乌克兰语文本不误判为俄语目标', lang.looksLikeTarget('Привіт, це український текст.', 'ru') === false);
+check('天城文不靠文字占比判印地语目标（hi/mr 共用天城文）', lang.looksLikeTarget('यह हिंदी में लिखा है।', 'hi') === false);
+check('上下文声明目标语言时，印地语天城文判定已是目标语言',
+  lang.looksLikeTarget('यह हिंदी में लिखा है।', 'hi', 'hi-IN') === true);
+check('页面声明马拉地语时，印地语目标不误判',
+  lang.looksLikeTarget('ही मराठी मजकूर आहे', 'hi', 'mr') === false);
 check('繁体段落对 zh 目标同样跳过', lang.looksLikeTarget('這是一段繁體中文，用來測試。', 'zh-Hans') === true);
 check(
   '日文段落（含假名）不会被判成中文目标语言',
@@ -245,6 +255,9 @@ check(
   lang.looksLikeTarget('中文日abcdefg', 'zh-Hans')
 );
 
+check('文字判定：单个假名混在英文里不判日文', lang.scriptLanguage('The word の appears here in English text') === null);
+check('文字判定：汉字较多的日文仍判 ja', lang.scriptLanguage('東京都知事選挙の結果発表') === 'ja');
+check('文字判定：天城文不再武断判成印地语', lang.scriptLanguage('ही मराठी मजकूर आहे') === null);
 check('文字判定：纯汉字 → zh', lang.scriptLanguage('这是一段中文文本') === 'zh');
 check('文字判定：出现假名 → ja（即使含汉字）', lang.scriptLanguage('日本語のテスト') === 'ja');
 check('文字判定：谚文 → ko', lang.scriptLanguage('한국어 테스트') === 'ko');
@@ -431,7 +444,16 @@ check('.math 容器跳过', rules.shouldSkipElement(el('span', null, { classes: 
 check('.katex 容器跳过', rules.shouldSkipElement(el('span', null, { classes: ['katex'] })) === 'math-class');
 check('.MathJax 容器跳过（大小写不敏感由 class 规则覆盖）',
   rules.shouldSkipElement(el('span', null, { classes: ['MathJax'] })) === 'math-class');
-check('SKIP_SELECTOR 带 class*=math', /class\*="math" i/.test(rules.SKIP_SELECTOR));
+check('.math 类名按 token 跳过，但 mathematics 不误杀',
+  rules.shouldSkipElement(el('span', null, { classes: ['mathematics'] })) === null &&
+  rules.shouldSkipElement(el('span', null, { classes: ['polymath'] })) === null &&
+  rules.shouldSkipElement(el('span', null, { classes: ['aftermath'] })) === null &&
+  rules.SKIP_SELECTOR.includes('.math') && !/class\*="math" i/.test(rules.SKIP_SELECTOR));
+check('公式类名变体 math-display 跳过', rules.shouldSkipElement(el('span', null, { classes: ['math-display'] })) === 'math-class');
+check('公式类名变体 mwe-math-element 跳过', rules.shouldSkipElement(el('span', null, { classes: ['mwe-math-element'] })) === 'math-class');
+check('公式类名大小写 MATH 跳过', rules.shouldSkipElement(el('span', null, { classes: ['MATH'] })) === 'math-class');
+check('SKIP_SELECTOR 覆盖 -math- 与 class~=math 变体',
+  rules.SKIP_SELECTOR.includes('[class*="-math-" i]') && rules.SKIP_SELECTOR.includes('[class~="math" i]'));
 
 const formulaFragments = ['poly(', ') log(', 'O(', 'log(n)', 'n^k', 'O(log n)', '∑i=0^n', 'α+β≤γ'];
 check('公式碎片全部判为 math',

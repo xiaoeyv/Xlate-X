@@ -76,6 +76,19 @@
     if (Object.keys(patch).length) CLT.engine.configure(patch);
   }
 
+  function declaredPageLanguage() {
+    try {
+      const root = document.documentElement || document.body;
+      return (
+        (root && root.getAttribute && root.getAttribute('lang')) ||
+        (document.body && document.body.getAttribute && document.body.getAttribute('lang')) ||
+        null
+      );
+    } catch (err) {
+      return null;
+    }
+  }
+
   /**
    * 当前选区锚点：同时保留 Range（滚动时重新定位）与初始 rect（选区已丢失时的兜底）。
    * 注意 cloneRange——右键菜单点击后页面可能改变选区，克隆的 Range 仍能给出稳定边界。
@@ -215,7 +228,10 @@
   async function readCache(source, target, text) {
     try {
       const result = await CLT.cacheClient.getMany(source, target, [text]);
-      return result.ok && result.hits ? result.hits[text] || null : null;
+      if (!result.ok || !result.hits) return null;
+      if (!Object.prototype.hasOwnProperty.call(result.hits, text)) return null;
+      const value = result.hits[text];
+      return typeof value === 'string' && value ? value : null;
     } catch (err) {
       return null;
     }
@@ -271,6 +287,10 @@
     selectionCtx.controller = controller;
 
     await bodyReady();
+    if (token !== selectionCtx.token) {
+      ok(sendResponse, message.id, { status: 'selection-superseded' });
+      return;
+    }
     card.open(currentAnchor());
     card.renderLoading({ source: text, meta: `${pairLabel(source, target)} · 本机推理` });
     armSelectionWatchdog(text, token);
@@ -284,11 +304,13 @@
     }
 
     let resolvedSource = source;
+    const contextLang = declaredPageLanguage();
     if (source === 'auto') {
       // 带上 target：文本本来就是目标语言时，resolveSource 直接返回目标语言、不碰检测模型
       const detection = await CLT.detector.resolveSource(text, {
         signal: controller.signal,
-        target
+        target,
+        contextLang
       });
       if (token !== selectionCtx.token) {
         ok(sendResponse, message.id, { status: 'selection-superseded' });
@@ -324,7 +346,7 @@
 
     // 兜底：检测置信度不足或用户把源语言写死时，中文段落仍可能被送进中文模型。
     // 这里按文字占比直接判"已是目标语言"，不调用模型、不写缓存。
-    if (CLT.lang.looksLikeTarget(text, target)) {
+    if (CLT.lang.looksLikeTarget(text, target, contextLang)) {
       card.renderSuccess({
         source: text,
         translation: text,
@@ -337,6 +359,10 @@
 
     // 划词与整页共用同一份 IndexedDB 缓存：先查，命中就不必再推理
     const cachedTranslation = await readCache(resolvedSource, target, text);
+    if (token !== selectionCtx.token) {
+      ok(sendResponse, message.id, { status: 'selection-superseded' });
+      return;
+    }
     if (cachedTranslation) {
       const payload = { translation: cachedTranslation, meta: `${pairLabel(resolvedSource, target)} · 缓存命中` };
       rememberResult(signature, payload);

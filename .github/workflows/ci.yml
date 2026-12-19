@@ -20,7 +20,7 @@ jobs:
         with:
           node-version: '20'
 
-      # 6 套冒烟测试：协议/引擎/浮层/整页/缓存，全部是零依赖的 Node 脚本
+      # 12 套冒烟测试：协议/引擎/浮层/整页/缓存，全部是零依赖的 Node 脚本
       - name: 冒烟测试
         run: |
           for file in tools/smoke-*.cjs; do

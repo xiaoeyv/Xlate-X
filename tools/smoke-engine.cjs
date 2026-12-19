@@ -16,6 +16,13 @@ const state = {
   createCalls: 0,
   createError: null,
   hangCreate: false,
+  /** 创建挂起但允许测试手动 resolve（验证多调用方超时互不影响） */
+  deferredCreate: false,
+  deferredCreateResolve: null,
+  deferredCreateResolvers: [],
+  detectorCreateCalls: 0,
+  detectorCreateResolvers: [],
+  detectorDestroyCalls: 0,
   /** 创建是否尊重 options.signal：模拟真实 API 对共享实例创建传入 signal 时的行为 */
   createHonorsSignal: false,
   translateError: null,
@@ -92,6 +99,12 @@ sandbox.Translator = {
     state.createCalls += 1;
     return new Promise((resolve, reject) => {
       if (state.hangCreate) return; // 模拟 create 永远不 settle
+      if (state.deferredCreate) {
+        const resolver = () => resolve(makeTranslatorInstance());
+        state.deferredCreateResolve = resolver;
+        state.deferredCreateResolvers.push(resolver);
+        return;
+      }
       if (state.createHonorsSignal && options && options.signal && options.signal.aborted) {
         const err = new Error('aborted');
         err.name = 'AbortError';
@@ -123,6 +136,7 @@ sandbox.LanguageDetector = {
     return state.detectorStatus;
   },
   create(options) {
+    state.detectorCreateCalls += 1;
     if (state.createHonorsSignal && options && options.signal && options.signal.aborted) {
       const err = new Error('aborted');
       err.name = 'AbortError';
@@ -130,7 +144,7 @@ sandbox.LanguageDetector = {
     }
     if (state.detectorCreateDeferred) {
       return new Promise((resolve, reject) => {
-        state.detectorCreateResolve = () => {
+        const resolver = () => {
           if (state.createHonorsSignal && options && options.signal && options.signal.aborted) {
             const err = new Error('aborted');
             err.name = 'AbortError';
@@ -148,9 +162,12 @@ sandbox.LanguageDetector = {
             },
             destroy() {
               state.detectorDestroyed = true;
+              state.detectorDestroyCalls += 1;
             }
           });
         };
+        state.detectorCreateResolve = resolver;
+        state.detectorCreateResolvers.push(resolver);
       });
     }
     return Promise.resolve({
@@ -164,6 +181,7 @@ sandbox.LanguageDetector = {
       },
       destroy() {
         state.detectorDestroyed = true;
+        state.detectorDestroyCalls += 1;
       }
     });
   }
@@ -329,7 +347,65 @@ function namedError(name, message) {
   res = await engine.translate('hang', { source: 'ko', target: 'zh-Hans' }, { createTimeoutMs: 60 });
   check('创建实例卡住时按超时返回（浮层不会永远转圈）', !res.ok && res.error.code === 'E_TIMEOUT', res.error);
   check('超时后清空实例池占位，允许下次重建', !engine.stats().pairs.includes('ko>zh'), engine.stats().pairs);
+
+  // 并发复用同一个卡住的创建任务：两个调用方都必须各自超时，不能永远挂起
+  const hangFirst = engine.translate('hang-a', { source: 'sv', target: 'zh-Hans' }, { createTimeoutMs: 50 });
+  const hangSecond = engine.translate('hang-b', { source: 'sv', target: 'zh-Hans' }, { createTimeoutMs: 80 });
+  const [hangFirstRes, hangSecondRes] = await Promise.all([hangFirst, hangSecond]);
+  check(
+    '并发复用创建任务时每个调用方都按超时返回',
+    !hangFirstRes.ok && hangFirstRes.error.code === 'E_TIMEOUT' &&
+      !hangSecondRes.ok && hangSecondRes.error.code === 'E_TIMEOUT',
+    [hangFirstRes.error, hangSecondRes.error]
+  );
+  check('并发超时后池占位被清理', !engine.stats().pairs.includes('sv>zh'), engine.stats().pairs);
   state.hangCreate = false;
+
+  // 不同调用方各自超时：短超时失败不能连带破坏仍在等待的长超时调用方
+  state.deferredCreate = true;
+  state.deferredCreateResolve = null;
+  state.deferredCreateResolvers = [];
+  const createCallsBeforeWait = state.createCalls;
+  const shortWait = engine.translate('short-wait', { source: 'fi', target: 'zh-Hans' }, { createTimeoutMs: 30 });
+  const longWait = engine.translate('long-wait', { source: 'fi', target: 'zh-Hans' }, { createTimeoutMs: 1000 });
+  const shortWaitRes = await shortWait;
+  check('短超时调用方先返回 E_TIMEOUT', !shortWaitRes.ok && shortWaitRes.error.code === 'E_TIMEOUT', shortWaitRes.error);
+  const thirdWait = engine.translate('third-wait', { source: 'fi', target: 'zh-Hans' }, { createTimeoutMs: 1000 });
+  check(
+    '仍有等待者时池占位保留，新调用复用同一创建任务',
+    state.createCalls === createCallsBeforeWait + 1 && engine.stats().pairs.includes('fi>zh'),
+    { createCalls: state.createCalls - createCallsBeforeWait, pairs: engine.stats().pairs }
+  );
+  state.deferredCreateResolve();
+  const [longWaitRes, thirdWaitRes] = await Promise.all([longWait, thirdWait]);
+  check(
+    '共享创建的长超时调用方仍成功拿到实例',
+    longWaitRes.ok && longWaitRes.data.text === '译文:long-wait' &&
+      thirdWaitRes.ok && thirdWaitRes.data.text === '译文:third-wait',
+    [longWaitRes.error || longWaitRes.data, thirdWaitRes.error || thirdWaitRes.data]
+  );
+  check('迟到的创建实例会放回池中供后续复用', engine.stats().pairs.includes('fi>zh'), engine.stats().pairs);
+  state.deferredCreate = false;
+  state.deferredCreateResolve = null;
+  state.deferredCreateResolvers = [];
+
+  // 最后一个等待者超时才清空占位；旧创建迟到且已有新占位时销毁旧实例，不泄漏
+  state.deferredCreate = true;
+  state.deferredCreateResolvers = [];
+  const destroyedBeforeOrphan = state.destroyed;
+  const orphanOld = await engine.translate('orphan-old', { source: 'lt', target: 'zh-Hans' }, { createTimeoutMs: 25 });
+  check('单等待者超时后清空占位', !orphanOld.ok && orphanOld.error.code === 'E_TIMEOUT' && !engine.stats().pairs.includes('lt>zh'), orphanOld.error);
+  const orphanNew = engine.translate('orphan-new', { source: 'lt', target: 'zh-Hans' }, { createTimeoutMs: 1000 });
+  check('旧占位清空后的新调用新建实例', state.deferredCreateResolvers.length === 2, state.deferredCreateResolvers.length);
+  state.deferredCreateResolvers[0]();
+  await sleep(5);
+  check('迟到旧实例遇到新占位且无等待者时被销毁', state.destroyed === destroyedBeforeOrphan + 1, state.destroyed - destroyedBeforeOrphan);
+  state.deferredCreateResolvers[1]();
+  const orphanNewRes = await orphanNew;
+  check('新占位的创建结果仍可用', orphanNewRes.ok && orphanNewRes.data.text === '译文:orphan-new', orphanNewRes.error || orphanNewRes.data);
+  state.deferredCreate = false;
+  state.deferredCreateResolve = null;
+  state.deferredCreateResolvers = [];
 
   res = await engine.translate('hi', { src: 'en', tgt: 'zh-Hans' });
   check('兼容 {src,tgt} 别名（回归）', res.ok && res.data.text === '译文:hi');
@@ -339,17 +415,17 @@ function namedError(name, message) {
 
   /* ---------- 6. 超时与取消 ---------- */
   const t0 = Date.now();
-  state.translateDelay = 120;
+  state.translateDelay = 300;
   const slow = await engine.translate('slow', { source: 'es', target: 'zh-Hans' }, { timeoutMs: 25 });
   const slowElapsed = Date.now() - t0;
   check('慢任务按超时返回 E_TIMEOUT', !slow.ok && slow.error.code === 'E_TIMEOUT');
-  check('超时及时返回（<100ms）', slowElapsed < 100);
+  check('超时及时返回（早于底层任务结束）', slowElapsed < 200);
 
   const startedAt = Date.now();
   const next = await engine.translate('next', { source: 'es', target: 'zh-Hans' }, { timeoutMs: 2000 });
   const nextWaited = Date.now() - startedAt;
   check('超时后下一个任务仍成功', next.ok);
-  check('下一任务等到前一个真正结束（串行未被破坏）', nextWaited >= 100);
+  check('下一任务等到前一个真正结束（串行未被破坏）', nextWaited >= 180);
 
   state.translateDelay = 4;
   const controller = new AbortController();
@@ -518,10 +594,84 @@ function namedError(name, message) {
   );
   state.detectorCreateDeferred = false;
   state.createHonorsSignal = false;
+  await detector.dispose(); // 先清掉上面已就绪的实例，确保超时用例走创建路径
+
+  // 检测器创建超时后不能留下一个永远挂起的共享 Promise
+  state.detectorCreateDeferred = true;
+  const detTimeout = await detector.detect('timeout text', { timeoutMs: 40 });
+  check('检测器创建超时返回 E_TIMEOUT', !detTimeout.ok && detTimeout.error.code === 'E_TIMEOUT', detTimeout);
+  const detRetry = await Promise.race([
+    detector.detect('retry text', { timeoutMs: 40 }),
+    sleep(400).then(() => ({ stuck: true }))
+  ]);
+  check(
+    '检测器超时后再次调用仍按超时返回（不挂旧 Promise）',
+    !detRetry.stuck && !detRetry.ok && detRetry.error.code === 'E_TIMEOUT',
+    detRetry
+  );
+  state.detectorCreateDeferred = false;
+  if (typeof state.detectorCreateResolve === 'function') state.detectorCreateResolve();
+  await sleep(5);
+  await detector.detect('fresh detector text'); // 重新建立正常实例，供下面的 dispose 用例检查
 
   state.detectorDestroyed = false;
   await detector.dispose();
   check('检测器 dispose 调用 destroy', state.detectorDestroyed === true);
+
+  // 检测器：短超时调用方失败后，长超时调用方仍应拿到可用实例
+  state.detectorCreateDeferred = true;
+  state.detectorCreateResolve = null;
+  state.detectorCreateResolvers = [];
+  const detectorCallsBeforeWait = state.detectorCreateCalls;
+  const detShortWait = detector.detect('short detector wait', { timeoutMs: 30 });
+  const detLongWait = detector.detect('long detector wait', { timeoutMs: 1000 });
+  const detShortWaitRes = await detShortWait;
+  check(
+    '检测器短超时调用方先返回 E_TIMEOUT',
+    !detShortWaitRes.ok && detShortWaitRes.error.code === 'E_TIMEOUT',
+    detShortWaitRes.error || detShortWaitRes.data
+  );
+  const detThirdWait = detector.detect('third detector wait', { timeoutMs: 1000 });
+  check(
+    '检测器仍有等待者时复用共享创建，不重复 create',
+    state.detectorCreateCalls === detectorCallsBeforeWait + 1,
+    state.detectorCreateCalls - detectorCallsBeforeWait
+  );
+  state.detectorCreateResolve();
+  const [detLongWaitRes, detThirdWaitRes] = await Promise.all([detLongWait, detThirdWait]);
+  check(
+    '检测器共享创建的长超时调用方仍拿到可用实例',
+    detLongWaitRes.ok && detLongWaitRes.data.reliable === true &&
+      detThirdWaitRes.ok && detThirdWaitRes.data.reliable === true,
+    [detLongWaitRes.error || detLongWaitRes.data, detThirdWaitRes.error || detThirdWaitRes.data]
+  );
+  state.detectorCreateDeferred = false;
+  state.detectorCreateResolve = null;
+  state.detectorCreateResolvers = [];
+  await detector.dispose();
+
+  // 检测器：最后一个等待者超时才清空占位；旧创建迟到且已有新占位时销毁旧实例
+  state.detectorCreateDeferred = true;
+  state.detectorCreateResolvers = [];
+  const detDestroyCallsBefore = state.detectorDestroyCalls;
+  const detOrphanOld = await detector.detect('orphan old detect', { timeoutMs: 25 });
+  check('检测器单等待者超时后清空占位', !detOrphanOld.ok && detOrphanOld.error.code === 'E_TIMEOUT', detOrphanOld.error);
+  const detOrphanNew = detector.detect('orphan new detect', { timeoutMs: 1000 });
+  check('检测器旧占位清空后新建共享任务', state.detectorCreateResolvers.length === 2, state.detectorCreateResolvers.length);
+  state.detectorCreateResolvers[0]();
+  await sleep(5);
+  check(
+    '检测器迟到旧实例遇到新占位且无等待者时被销毁',
+    state.detectorDestroyCalls === detDestroyCallsBefore + 1,
+    state.detectorDestroyCalls - detDestroyCallsBefore
+  );
+  state.detectorCreateResolvers[1]();
+  const detOrphanNewRes = await detOrphanNew;
+  check('检测器新占位创建结果仍可用', detOrphanNewRes.ok && detOrphanNewRes.data.reliable === true, detOrphanNewRes.error || detOrphanNewRes.data);
+  state.detectorCreateDeferred = false;
+  state.detectorCreateResolve = null;
+  state.detectorCreateResolvers = [];
+  await detector.dispose();
 
   /* ---------- 8.5 页面批次队列（并发 / 失败隔离 / 超时） ---------- */
   const LimitedQueue = CLT.queues.LimitedQueue;
@@ -639,6 +789,12 @@ function namedError(name, message) {
 
   /* ---------- 8.8 真实环境小坑：方向 / 流式块 / 检测字段 ---------- */
   check('旧区域标签 id_ID 归一为 id', aiApi.languageTagCandidates('id_ID').includes('id'));
+  const zhHantCandidates = aiApi.languageTagCandidates('zh-Hant');
+  check(
+    'zh-Hant 探测候选不包含基础 zh（避免把简体可用误报成繁体可用）',
+    zhHantCandidates.includes('zh-Hant') && !zhHantCandidates.includes('zh'),
+    zhHantCandidates
+  );
 
   const cumulativeRaw = {
     translateStreaming() {
@@ -669,6 +825,82 @@ function namedError(name, message) {
     (await aiApi.translate(cumulativeRaw, 'x')) === '你好世界'
   );
 
+  const incrementalRaw = {
+    translateStreaming() {
+      const chunks = ['a', 'a'];
+      let index = 0;
+      return {
+        getReader() {
+          return {
+            async read() {
+              if (index >= chunks.length) return { done: true };
+              return { done: false, value: chunks[index++] };
+            },
+            releaseLock() {}
+          };
+        }
+      };
+    }
+  };
+  const incrementalDeltas = [];
+  await aiApi.translateStreaming(incrementalRaw, 'x', (chunk) => incrementalDeltas.push(chunk));
+  check(
+    '增量流里重复的片段不会被吞掉',
+    JSON.stringify(incrementalDeltas) === JSON.stringify(['a', 'a']) && incrementalDeltas.join('') === 'aa',
+    incrementalDeltas
+  );
+
+  const repeatedCumulativeRaw = {
+    translateStreaming() {
+      const chunks = ['ab', 'ab', 'abc'];
+      let index = 0;
+      return {
+        getReader() {
+          return {
+            async read() {
+              if (index >= chunks.length) return { done: true };
+              return { done: false, value: chunks[index++] };
+            },
+            releaseLock() {}
+          };
+        }
+      };
+    }
+  };
+  const repeatedCumulativeDeltas = [];
+  await aiApi.translateStreaming(repeatedCumulativeRaw, 'x', (chunk) => repeatedCumulativeDeltas.push(chunk));
+  check(
+    '累积流里重复的全量块后继续延伸时不重复输出',
+    JSON.stringify(repeatedCumulativeDeltas) === JSON.stringify(['ab', 'c']) &&
+      repeatedCumulativeDeltas.join('') === 'abc',
+    repeatedCumulativeDeltas
+  );
+
+  const failingIterable = {
+    translateStreaming() {
+      return {
+        async *[Symbol.asyncIterator]() {
+          yield 'part';
+          throw new Error('stream broke');
+        }
+      };
+    }
+  };
+  let iterableError = null;
+  const iterableDeltas = [];
+  try {
+    await aiApi.translateStreaming(failingIterable, 'x', (chunk) => iterableDeltas.push(chunk));
+  } catch (err) {
+    iterableError = err;
+  }
+  check(
+    'async iterable 流中途抛错向上传播且不降级重发全文',
+    !!iterableError &&
+      /stream broke/.test(String(iterableError.message)) &&
+      iterableDeltas.join('') === 'part',
+    { error: iterableError && iterableError.message, deltas: iterableDeltas }
+  );
+
   const modernDetections = aiApi.normalizeDetectionResults([
     { detectedLanguage: 'id', confidence: 0.8 },
     { detectedLanguage: 'en', confidence: 0.9 }
@@ -689,6 +921,8 @@ function namedError(name, message) {
   check('无 Translator 全局 → E_UNSUPPORTED', !unsupported.ok && unsupported.error.code === 'E_UNSUPPORTED');
 
   /* ---------- 10. 运行时限流配置 ---------- */
+  const defaultQueue = engine.stats().queue || {};
+  check('调度器默认启用限流', defaultQueue.rateLimitEnabled === true, defaultQueue);
   const configured = engine.configure({
     rateLimitEnabled: false,
     rateLimitRefill: 16,

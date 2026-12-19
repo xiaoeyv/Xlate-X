@@ -186,10 +186,56 @@
         <input type="checkbox" id="dynamic-content" />
       </div>
 
+      <div class="field field-inline">
+        <div>
+          <label for="page-budget-enabled" data-i18n="ui.pageBudgetEnabled">启用整页翻译段落上限</label>
+          <p class="note" data-i18n="ui.pageBudgetEnabledHint">
+            关闭后不限制整页翻译的段落与字符预算（视为无上限）。下次整页翻译时生效。
+          </p>
+        </div>
+        <input
+          type="checkbox"
+          id="page-budget-enabled"
+          role="switch"
+          aria-controls="page-budget-slider page-budget"
+          aria-describedby="page-budget-hint"
+          data-i18n-attr="aria-label:ui.pageBudgetEnabled"
+        />
+      </div>
+
       <div class="field">
-        <label for="page-budget" data-i18n="ui.pageBudget">整页翻译段落上限</label>
-        <select id="page-budget"></select>
-        <p class="note" data-i18n="ui.pageBudgetHint">默认 1,200 段。总字符上限为段落上限的 100 倍，动态内容使用相同的段落上限。下次整页翻译时生效。</p>
+        <label for="page-budget-slider" id="page-budget-label" data-i18n="ui.pageBudget">整页翻译段落上限</label>
+        <div class="range-control">
+          <input
+            type="range"
+            id="page-budget-slider"
+            class="range-slider"
+            min="600"
+            max="19200"
+            step="1"
+            value="1200"
+            aria-labelledby="page-budget-label"
+            aria-describedby="page-budget-hint"
+          />
+          <div class="range-number">
+            <input
+              type="number"
+              id="page-budget"
+              class="number-input"
+              min="600"
+              max="19200"
+              step="1"
+              inputmode="numeric"
+              value="1200"
+              aria-labelledby="page-budget-label"
+              aria-describedby="page-budget-hint"
+            />
+            <span class="range-unit" data-i18n="ui.segmentsUnit">段</span>
+          </div>
+        </div>
+        <p class="note" id="page-budget-hint" data-i18n="ui.pageBudgetHint">
+          开启时默认 1,200 段。总字符上限为段落上限的 100 倍，动态内容使用相同的段落上限。下次整页翻译时生效。
+        </p>
       </div>
 
       <div class="field field-inline">
@@ -214,21 +260,80 @@
             划词（用户主动操作）始终优先，不受后台限流排队影响。关闭后仅受并发与模型本身速度限制。
           </p>
         </div>
-        <input type="checkbox" id="rate-limit-enabled" />
+        <input
+          type="checkbox"
+          id="rate-limit-enabled"
+          role="switch"
+          aria-controls="rate-limit-refill-slider rate-limit-refill rate-limit-capacity-slider rate-limit-capacity"
+        />
       </div>
 
       <div class="field">
-        <label for="rate-limit-refill">每秒补充令牌</label>
-        <select id="rate-limit-refill"></select>
-        <p class="note">
+        <label for="rate-limit-refill-slider" id="rate-limit-refill-label">每秒补充令牌</label>
+        <div class="range-control">
+          <input
+            type="range"
+            id="rate-limit-refill-slider"
+            class="range-slider"
+            min="2"
+            max="32"
+            step="1"
+            value="8"
+            aria-labelledby="rate-limit-refill-label"
+            aria-describedby="rate-limit-refill-hint"
+          />
+          <div class="range-number">
+            <input
+              type="number"
+              id="rate-limit-refill"
+              class="number-input"
+              min="2"
+              max="32"
+              step="1"
+              inputmode="numeric"
+              value="8"
+              aria-labelledby="rate-limit-refill-label"
+              aria-describedby="rate-limit-refill-hint"
+            />
+            <span class="range-unit" data-i18n="ui.tokensPerSecUnit">令牌/秒</span>
+          </div>
+        </div>
+        <p class="note" id="rate-limit-refill-hint">
           1 个令牌约等于 250 字符（短文本最低按 0.2 个令牌计）。令牌补充越快，整页与动态翻译推进越快。
         </p>
       </div>
 
       <div class="field">
-        <label for="rate-limit-capacity">令牌桶容量（突发）</label>
-        <select id="rate-limit-capacity"></select>
-        <p class="note">
+        <label for="rate-limit-capacity-slider" id="rate-limit-capacity-label">令牌桶容量（突发）</label>
+        <div class="range-control">
+          <input
+            type="range"
+            id="rate-limit-capacity-slider"
+            class="range-slider"
+            min="4"
+            max="64"
+            step="1"
+            value="16"
+            aria-labelledby="rate-limit-capacity-label"
+            aria-describedby="rate-limit-capacity-hint"
+          />
+          <div class="range-number">
+            <input
+              type="number"
+              id="rate-limit-capacity"
+              class="number-input"
+              min="4"
+              max="64"
+              step="1"
+              inputmode="numeric"
+              value="16"
+              aria-labelledby="rate-limit-capacity-label"
+              aria-describedby="rate-limit-capacity-hint"
+            />
+            <span class="range-unit" data-i18n="ui.tokensUnit">令牌</span>
+          </div>
+        </div>
+        <p class="note" id="rate-limit-capacity-hint">
           短时间最多可累积的令牌数，决定可突发处理的文本量；单个长请求的折算上限也不会超过该容量。
         </p>
       </div>

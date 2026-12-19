@@ -1,6 +1,6 @@
 /**
- * 临时运行时冒烟测试：用最小 chrome API 桩在 Node 里跑通 SW 路由
- * 运行：node tools/_runtime-smoke.cjs
+ * 冒烟测试：用最小 chrome API 桩在 Node 里跑通 SW 路由
+ * 运行：node tools/smoke-sw.cjs
  */
 const fs = require('fs');
 const path = require('path');
@@ -150,6 +150,11 @@ function check(name, cond, extra) {
 
   const settings = await dispatch(CLT.messages.createRequest('settings.get'), EXTENSION_SENDER);
   check('settings.get 成功且合并默认值', settings.ok && settings.data.targetLang === 'en' && 'sourceLang' in settings.data);
+  check(
+    '默认启用推理限流且默认启用段落上限（兼容旧设置）',
+    settings.ok && settings.data.rateLimitEnabled === true && settings.data.pageBudgetEnabled === true,
+    { rateLimitEnabled: settings.data.rateLimitEnabled, pageBudgetEnabled: settings.data.pageBudgetEnabled }
+  );
 
   const savedBeforeMigration = state.saved;
   state.saved = { version: 1, defaultMode: 'bilingual', targetLang: 'en' };
@@ -326,13 +331,30 @@ function check(name, cond, extra) {
     setRateLimit.data
   );
   const badRateLimit = await dispatch(
-    CLT.messages.createRequest('settings.set', { rateLimitRefill: 7, rateLimitCapacity: 3 }),
+    CLT.messages.createRequest('settings.set', { rateLimitRefill: 1, rateLimitCapacity: 3 }),
     EXTENSION_SENDER
   );
   check(
-    '非法限流档位被校验拒绝',
+    '越界限流数值被校验拒绝',
     badRateLimit.ok && badRateLimit.data.rejected.length === 2,
     badRateLimit.data
+  );
+  const customRateLimit = await dispatch(
+    CLT.messages.createRequest('settings.set', {
+      rateLimitRefill: 7,
+      rateLimitCapacity: 33,
+      pageBudgetUnits: 5000
+    }),
+    EXTENSION_SENDER
+  );
+  check(
+    '区间内自定义数值可通过校验并持久化',
+    customRateLimit.ok &&
+      customRateLimit.data.settings.rateLimitRefill === 7 &&
+      customRateLimit.data.settings.rateLimitCapacity === 33 &&
+      customRateLimit.data.settings.pageBudgetUnits === 5000 &&
+      customRateLimit.data.rejected.length === 0,
+    customRateLimit.data
   );
   state.saved = savedBeforeRate;
 

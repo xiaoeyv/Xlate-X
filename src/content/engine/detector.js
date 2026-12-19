@@ -54,51 +54,88 @@
     if (!isSupported()) {
       return Promise.reject(errs.create(ERROR_CODES.UNSUPPORTED, { api: 'LanguageDetector' }));
     }
-    if (instancePromise) return instancePromise;
 
-    const emit = (payload) => {
-      if (typeof opts.onProgress === 'function') {
-        try {
-          opts.onProgress(payload);
-        } catch (err) {
-          console.warn('[CLT] detect onProgress 回调抛错：', err);
+    if (!instancePromise) {
+      const emit = (payload) => {
+        if (typeof opts.onProgress === 'function') {
+          try {
+            opts.onProgress(payload);
+          } catch (err) {
+            console.warn('[CLT] detect onProgress 回调抛错：', err);
+          }
         }
-      }
-    };
+      };
 
-    const task = CLT.aiApi.createDetector({
-      onProgress: (loaded) => emit({ phase: 'downloading', loaded })
-    })
-      .then((instance) => {
-        emit({ phase: 'ready', loaded: 1 });
-        return instance;
+      let task;
+      task = CLT.aiApi.createDetector({
+        onProgress: (loaded) => emit({ phase: 'downloading', loaded })
       })
-      .catch((err) => {
-        instancePromise = null;
-        // 检测器是全局单模型，没有语言对；用「语言检测」告诉用户要下载哪一个
-        throw errs.toEngineError(err, 'prepare', '语言检测');
-      });
+        .then((instance) => {
+          if (task.__cltDetached) {
+            if (!instancePromise) {
+              // 超时清掉占位后创建才完成：放回共享槽位，后续调用继续复用健康实例
+              instancePromise = task;
+              task.__cltDetached = false;
+            } else if (instancePromise !== task) {
+              if ((task.__cltWaiters || 0) === 0) {
+                CLT.aiApi.destroy(instance);
+                return instance;
+              }
+              return instance;
+            }
+          }
+          emit({ phase: 'ready', loaded: 1 });
+          return instance;
+        })
+        .catch((err) => {
+          if (instancePromise === task) instancePromise = null;
+          // 检测器是全局单模型，没有语言对；用「语言检测」告诉用户要下载哪一个
+          throw errs.toEngineError(err, 'prepare', '语言检测');
+        });
+      task.__cltDetached = false;
+      task.__cltWaiters = 0;
+      instancePromise = task;
+    }
 
-    instancePromise = task;
-
+    const pending = instancePromise;
     // create() 本身没有内建超时：卡住时整页会永远停在「检测源语言」，
-    // 这里给调用方一个可控的兜底（下载路径不传 timeoutMs，允许等几分钟）
+    // 这里给每个调用方一个可控的兜底（下载路径不传 timeoutMs，允许等几分钟）
     const timeoutMs = Number.isInteger(opts.timeoutMs) ? opts.timeoutMs : 0;
-    if (timeoutMs <= 0) return task;
+    return waitForDetector(pending, timeoutMs);
+  }
 
+  function waitForDetector(pending, timeoutMs) {
+    pending.__cltWaiters = (pending.__cltWaiters || 0) + 1;
+    let settled = false;
+    const release = () => {
+      if (settled) return;
+      settled = true;
+      pending.__cltWaiters = Math.max(0, (pending.__cltWaiters || 1) - 1);
+    };
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        reject(
-          errs.create(ERROR_CODES.TIMEOUT, { stage: 'detector-create', timeoutMs }, '语言检测模型加载超时')
-        );
-      }, timeoutMs);
-      task.then(
+      let timer = null;
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          release();
+          // 仍有其他等待者时保留共享占位，避免重复 create；只有最后一个等待者超时才作废
+          if ((pending.__cltWaiters || 0) === 0 && instancePromise === pending) {
+            instancePromise = null;
+            pending.__cltDetached = true;
+          }
+          reject(
+            errs.create(ERROR_CODES.TIMEOUT, { stage: 'detector-create', timeoutMs }, '语言检测模型加载超时')
+          );
+        }, timeoutMs);
+      }
+      pending.then(
         (value) => {
-          clearTimeout(timer);
+          if (timer) clearTimeout(timer);
+          release();
           resolve(value);
         },
         (error) => {
-          clearTimeout(timer);
+          if (timer) clearTimeout(timer);
+          release();
           reject(error);
         }
       );
@@ -220,7 +257,7 @@
           sameLanguage: true
         });
       }
-    } else if (opts.target && CLT.lang.looksLikeTarget(value, opts.target)) {
+    } else if (opts.target && CLT.lang.looksLikeTarget(value, opts.target, opts.contextLang)) {
       // 文字分不出语种（拉丁/西里尔）时，才退回目标文字占比启发式
       return toResult({
         lang: CLT.lang.toUiCode(opts.target),

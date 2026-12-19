@@ -167,7 +167,7 @@ function check(name, cond, actual) {
   check(
     '单帧使用默认页面预算',
     state.sent[0].payload.maxUnits === 1200 && state.sent[0].payload.maxChars === 120000 &&
-      state.sent[0].payload.maxDynamicUnits === 1200,
+      state.sent[0].payload.maxDynamicUnits === 1200 && state.sent[0].payload.rateLimitEnabled === true,
     state.sent[0].payload
   );
 
@@ -218,6 +218,50 @@ function check(name, cond, actual) {
   check('非法页面预算被拒绝并保留原值', invalidBudget.ok &&
     invalidBudget.data.rejected.some((item) => item.key === 'pageBudgetUnits') &&
     invalidBudget.data.settings.pageBudgetUnits === 4800, invalidBudget);
+
+  const budgetOff = await dispatch(CLT.messages.createRequest('settings.set', { pageBudgetEnabled: false }));
+  check(
+    '关闭段落上限开关可保存',
+    budgetOff.ok && budgetOff.data.settings.pageBudgetEnabled === false && budgetOff.data.rejected.length === 0,
+    budgetOff
+  );
+  state.sent = [];
+  await dispatch(CLT.messages.createRequest('page.start', { tabId: 1, src: 'en', tgt: 'zh-Hans' }));
+  const perFrameUnlimited = Math.floor(CLT.LIMITS.PAGE_BUDGET_UNLIMITED / 2);
+  check(
+    '关闭段落上限时下发无上限预算并按帧保留',
+    state.sent.length === 2 &&
+      state.sent.every((item) =>
+        item.payload.maxUnits === perFrameUnlimited &&
+        item.payload.maxChars === perFrameUnlimited &&
+        item.payload.maxDynamicUnits === perFrameUnlimited
+      ),
+    state.sent.map((item) => item.payload)
+  );
+  const budgetOn = await dispatch(CLT.messages.createRequest('settings.set', { pageBudgetEnabled: true }));
+  check('重新开启段落上限开关可保存', budgetOn.ok && budgetOn.data.settings.pageBudgetEnabled === true, budgetOn);
+  state.sent = [];
+  await dispatch(CLT.messages.createRequest('page.start', { tabId: 1, src: 'en', tgt: 'zh-Hans' }));
+  check(
+    '重新开启后仍应用所选段落上限',
+    state.sent.length === 2 &&
+      state.sent.every((item) =>
+        item.payload.maxUnits === 2400 &&
+        item.payload.maxChars === 240000 &&
+        item.payload.maxDynamicUnits === 2400
+      ),
+    state.sent.map((item) => item.payload)
+  );
+  const invalidBudgetToggle = await dispatch(
+    CLT.messages.createRequest('settings.set', { pageBudgetEnabled: 'yes' })
+  );
+  check(
+    '非法段落上限开关值被拒绝并保留原值',
+    invalidBudgetToggle.ok &&
+      invalidBudgetToggle.data.rejected.some((item) => item.key === 'pageBudgetEnabled') &&
+      invalidBudgetToggle.data.settings.pageBudgetEnabled === true,
+    invalidBudgetToggle
+  );
 
   // 保护模式聚合
   state.sent = [];

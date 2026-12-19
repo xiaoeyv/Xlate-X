@@ -123,7 +123,7 @@
 
       this.capacity = positiveNumber(opts.capacity, LIMITS.ENGINE_BUCKET_CAPACITY);
       this.refillPerSec = positiveNumber(opts.refillPerSec, LIMITS.ENGINE_BUCKET_REFILL);
-      /** 是否启用令牌桶限流；关闭后仅受并发与模型速度限制（user 优先级语义不变） */
+      /** 是否启用令牌桶限流；默认开启，关闭后仅受并发与模型速度限制（user 优先级语义不变） */
       this.rateLimitEnabled = opts.rateLimitEnabled !== false;
 
       /** 待调度任务：按 priority、seq 升序 */

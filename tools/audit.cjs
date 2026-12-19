@@ -96,17 +96,18 @@ else pass(`manifest 引用的 ${referenced.length} 个文件均存在`);
 
 const injector = fs.readFileSync(path.join(ROOT, 'src/background/injector.js'), 'utf8');
 const listed = [...injector.matchAll(/'(src\/[^']+\.js)'/g)].map((match) => match[1]);
+if (!listed.length) fail('内容脚本注入列表解析失败', '未找到任何 src/*.js 条目');
 const missingContent = listed.filter((file) => !fs.existsSync(path.join(ROOT, file)));
 if (missingContent.length) fail('内容脚本注入列表里有不存在的文件', missingContent.join(', '));
-else pass(`内容脚本注入列表 ${listed.length} 个文件均存在`);
+else if (listed.length) pass(`内容脚本注入列表 ${listed.length} 个文件均存在`);
 
 /* ---------------- 4. 源码静态检查 ---------------- */
 
 const FORBIDDEN = [
   { pattern: /\beval\s*\(/, name: 'eval()' },
-  { pattern: /new\s+Function\s*\(/, name: 'new Function()' },
-  { pattern: /\.innerHTML\s*=/, name: 'innerHTML 赋值' },
-  { pattern: /\.outerHTML\s*=/, name: 'outerHTML 赋值' },
+  { pattern: /\bnew\s+Function\s*\(|\bFunction\s*\(/, name: 'new Function()' },
+  { pattern: /\.innerHTML\s*(?:[+\-*/%&|^]|\?\?|&&|\|\||<<|>>>?)?=(?!=)/, name: 'innerHTML 赋值' },
+  { pattern: /\.outerHTML\s*(?:[+\-*/%&|^]|\?\?|&&|\|\||<<|>>>?)?=(?!=)/, name: 'outerHTML 赋值' },
   { pattern: /insertAdjacentHTML\s*\(/, name: 'insertAdjacentHTML()' },
   { pattern: /document\.write\s*\(/, name: 'document.write()' },
   { pattern: /\bfetch\s*\(/, name: 'fetch()' },
@@ -126,14 +127,52 @@ const sourceFiles = walk('src', []).filter((file) => file.endsWith('.js'));
 
 for (const file of sourceFiles) {
   const lines = fs.readFileSync(path.join(ROOT, file), 'utf8').split('\n');
+  let inBlockComment = false;
   lines.forEach((line, index) => {
     const text = line.trim();
-    // 跳过注释行：本项目里的 "永不使用 innerHTML" 之类说明不算违规
-    if (text.startsWith('//') || text.startsWith('*') || text.startsWith('/*')) return;
+    // 剥掉注释后再扫描：跳过纯注释行（"永不使用 innerHTML" 之类说明不算违规），
+    // 但保留字符串里的 //（URL 等），也不让行内 /* comment */ 掩盖后面的真实赋值。
+    let code = '';
+    let quote = null;
+    for (let i = 0; i < line.length; i += 1) {
+      const ch = line[i];
+      const next = line[i + 1];
+      if (inBlockComment) {
+        if (ch === '*' && next === '/') {
+          inBlockComment = false;
+          i += 1;
+        }
+        continue;
+      }
+      if (quote) {
+        code += ch;
+        if (ch === '\\' && i + 1 < line.length) {
+          code += line[i + 1];
+          i += 1;
+          continue;
+        }
+        if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'" || ch === '`') {
+        quote = ch;
+        code += ch;
+        continue;
+      }
+      if (ch === '/' && next === '/') break;
+      if (ch === '/' && next === '*') {
+        inBlockComment = true;
+        i += 1;
+        continue;
+      }
+      code += ch;
+    }
+    const scan = code.trim();
+    if (!scan) return;
 
     for (const rule of FORBIDDEN) {
       if (rule.allowFiles && rule.allowFiles.includes(file)) continue;
-      if (rule.pattern.test(line)) fail(`${rule.name} 出现在 ${file}:${index + 1}`, text.slice(0, 120));
+      if (rule.pattern.test(scan)) fail(`${rule.name} 出现在 ${file}:${index + 1}`, text.slice(0, 120));
     }
   });
 }

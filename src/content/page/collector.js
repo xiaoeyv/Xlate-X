@@ -171,7 +171,9 @@
         if (child.nodeType !== 1) continue;
 
         const intent = rules.translateIntentOf(child);
-        const nextEnabled = intent === 'yes' ? true : intent === 'no' ? false : enabled;
+        let nextEnabled = enabled;
+        if (intent === 'yes') nextEnabled = true;
+        else if (intent === 'no') nextEnabled = false;
         const skip = rules.shouldSkipElement(child);
         if (skip) {
           // translate="no" 里显式标了 translate="yes" 的子树仍参与整句（Google Uo 同款语义）
@@ -256,7 +258,9 @@
         if (child.nodeType !== 1) continue;
 
         const intent = rules.translateIntentOf(child);
-        const nextEnabled = intent === 'yes' ? true : intent === 'no' ? false : enabled;
+        let nextEnabled = enabled;
+        if (intent === 'yes') nextEnabled = true;
+        else if (intent === 'no') nextEnabled = false;
         const skip = rules.shouldSkipElement(child);
         if (skip) {
           if (rules.isTranslateOptOutSkip(skip) && rules.hasTranslateOverride(child)) {
@@ -413,20 +417,45 @@
    * 仍有阅读价值（图片说明、图标按钮标签）。这里单独补收一遍后代属性。
    */
   function collectDescendantAttributes(element, push) {
-    const walk = (node) => {
+    const walk = (node, optedOut) => {
       const children = node.children || [];
       for (const child of children) {
+        const tag = child.tagName;
+        const placeholderHost = tag === 'INPUT' || tag === 'TEXTAREA';
+        const intent = rules.translateIntentOf(child);
+        let active = !optedOut;
+        if (optedOut && intent === 'yes') active = true;
+
         const skip = rules.shouldSkipElement(child);
-        if (skip) {
-          // translate="no" 内显式标了 yes 的子树，属性也要继续收
-          if (rules.isTranslateOptOutSkip(skip) && rules.hasTranslateOverride(child)) walk(child);
+        if (!active) {
+          // translate="no" 内只下钻寻找显式 translate="yes" 子树，不翻译未声明的兄弟分支
+          if (skip) {
+            if (rules.isTranslateOptOutSkip(skip) && rules.hasTranslateOverride(child)) {
+              walk(child, true);
+            }
+            continue;
+          }
+          walk(child, true);
           continue;
         }
+
+        if (skip && !(placeholderHost && skip === `tag:${String(tag).toLowerCase()}`)) {
+          if (rules.isTranslateOptOutSkip(skip) && rules.hasTranslateOverride(child)) {
+            walk(child, true);
+          }
+          continue;
+        }
+
+        if (placeholderHost) {
+          if (!rules.shouldSkipAttributes(child)) collectAttributes(child, push);
+          continue;
+        }
+
         collectAttributes(child, push);
-        walk(child);
+        walk(child, false);
       }
     };
-    walk(element);
+    walk(element, false);
   }
 
   /** 这些容器的直接子元素是「同级项」，必须整组统一模式 */
@@ -470,10 +499,8 @@
    * 关键补充：只要有一个同级项**结构复杂**（单元格里再套块级容器、li 里嵌子列表），
    * 整组放弃"原地替换"，统一降级为双语插入 —— 否则那个复杂项只能递归处理，
    * 就会出现"这一格插译文、那一格改文本"的混搭。
-   *
-   * @param {boolean} forceBlock 上层已要求本子树只用双语模式
    */
-  function emitGroup(peers, push, visit, forceBlock, immersive, styleCache) {
+  function emitGroup(peers, push, visit, immersive, styleCache) {
     const simple = [];
     const complex = [];
 
@@ -506,8 +533,8 @@
       else push(makeBlockUnit(item.el, item.text, styleCache));
     }
 
-    // 双语模式下：复杂项递归时强制双语，保证整组不出现混搭
-    for (const peer of complex) visit(peer, mode === 'block');
+    // 双语模式下：复杂项递归，保证整组不出现混搭
+    for (const peer of complex) visit(peer);
   }
 
   /**
@@ -541,7 +568,7 @@
         skips.handled += 1;
         return;
       }
-      if (chars + unit.chars > maxChars) {
+      if (units.length > 0 && chars + unit.chars > maxChars) {
         truncated = true;
         skips.budget += 1;
         return;
@@ -551,30 +578,71 @@
       if (units.length >= maxUnits) truncated = true;
     };
 
-    const visit = (element, forceBlock) => {
+    const visit = (element, underTranslateOptOut) => {
       if (!element || element.nodeType !== 1) return;
       if (truncated) return;
       const placeholderHost = element.tagName === 'INPUT' || element.tagName === 'TEXTAREA';
       // INPUT/TEXTAREA 本身在 SKIP_SELECTOR 里，但 placeholder 正是要收集它们。
       // 因此这类元素只检查祖先，属性级隐藏规则在下一步单独判断。
-      const ancestorProbe = placeholderHost && element.parentElement ? element.parentElement : element;
+      // 直挂 ShadowRoot 的控件没有 parentElement，要沿宿主继续向上找。
+      const placeholderParent =
+        element.parentElement || (element.parentNode && element.parentNode.host) || null;
+      const ancestorProbe = placeholderHost && placeholderParent ? placeholderParent : element;
       const skipReason = rules.shouldSkipElement(element);
 
+      if (underTranslateOptOut && rules.translateIntentOf(element) === 'yes') {
+        underTranslateOptOut = false;
+      }
+
+      if (underTranslateOptOut) {
+        // 仍在 translate="no" 容器内：自身不翻，只下钻寻找显式 translate="yes" 子树
+        if (skipReason) {
+          if (rules.isTranslateOptOutSkip(skipReason) && rules.hasTranslateOverride(element)) {
+            const children = element.children;
+            for (let i = 0; i < children.length; i += 1) {
+              if (truncated) return;
+              visit(children[i], true);
+            }
+            if (element.shadowRoot && !truncated) {
+              const shadowChildren = element.shadowRoot.children || [];
+              for (let i = 0; i < shadowChildren.length; i += 1) {
+                if (truncated) return;
+                visit(shadowChildren[i], true);
+              }
+            }
+          }
+          return;
+        }
+        const children = element.children;
+        for (let i = 0; i < children.length; i += 1) {
+          if (truncated) return;
+          visit(children[i], true);
+        }
+        if (element.shadowRoot && !truncated) {
+          const shadowChildren = element.shadowRoot.children || [];
+          for (let i = 0; i < shadowChildren.length; i += 1) {
+            if (truncated) return;
+            visit(shadowChildren[i], true);
+          }
+        }
+        return;
+      }
+
       // 1) translate="no" / .notranslate：若子树里有显式 translate="yes"/.translate，
-      //    跳过容器自身（含它的属性）继续下钻；子节点各自还会再过一遍跳过规则。
-      //    必须排在 hasBlockedAncestor 之前：容器自身就命中祖先规则，先判会整棵剪掉。
+      //    跳过容器自身（含它的属性）继续下钻；中间包装层仍保持 opted-out，
+      //    直到遇到真正的 translate="yes" 才恢复翻译。
       if (skipReason && rules.isTranslateOptOutSkip(skipReason)) {
         if (rules.hasTranslateOverride(element)) {
           const children = element.children;
           for (let i = 0; i < children.length; i += 1) {
             if (truncated) return;
-            visit(children[i], forceBlock);
+            visit(children[i], true);
           }
           if (element.shadowRoot && !truncated) {
             const shadowChildren = element.shadowRoot.children || [];
             for (let i = 0; i < shadowChildren.length; i += 1) {
               if (truncated) return;
-              visit(shadowChildren[i], forceBlock);
+              visit(shadowChildren[i], true);
             }
           }
           return;
@@ -618,7 +686,7 @@
       if (peers) {
         // 整组只处理同级项，容器自身的裸文本（flex 行里的 "Total" 等）也要收
         collectDirectText(element, push, !immersive);
-        emitGroup(peers, push, visit, !!forceBlock, immersive, styleCache);
+        emitGroup(peers, push, visit, immersive, styleCache);
         // 同级项之外的直接子元素（display:contents 包装层、非 LI 的说明项、
         // 横向容器里的图标/空占位、不满足 isBlockLike||isControlRegion 的卡片）
         // 旧实现直接 return，导致这些子树里的正文完全没有任何入口。
@@ -629,7 +697,7 @@
           if (truncated) return;
           const child = remaining[i];
           if (handled.has(child)) continue;
-          visit(child, !!forceBlock && !immersive);
+          visit(child);
         }
         return;
       }
@@ -683,7 +751,7 @@
       const children = element.children;
       for (let i = 0; i < children.length; i += 1) {
         if (truncated) return;
-        visit(children[i], forceBlock);
+        visit(children[i]);
       }
 
       // Shadow DOM：宿主自身可能只是组件壳，正文在 shadowRoot 里。
@@ -701,7 +769,7 @@
             }
             continue;
           }
-          visit(child, forceBlock);
+          visit(child);
         }
       }
     };

@@ -53,6 +53,7 @@
   let bound = false;
   let styleInjected = false;
   let pointerStart = null;
+  let pointerDragged = false;
 
   function elementPath(event) {
     if (typeof event.composedPath === 'function') return event.composedPath();
@@ -82,8 +83,9 @@
     return false;
   }
 
-  /** 划词拖拽：mousedown 与 click 之间位移超过阈值就认为是在选文本 */
+  /** 划词拖拽：pointerdown 与 click 之间位移超过阈值就认为是在选文本 */
   function wasDrag(event) {
+    if (pointerDragged) return true;
     if (!pointerStart) return false;
     const dx = Math.abs(event.clientX - pointerStart.x);
     const dy = Math.abs(event.clientY - pointerStart.y);
@@ -92,6 +94,23 @@
 
   function onPointerDown(event) {
     pointerStart = { x: event.clientX, y: event.clientY };
+    pointerDragged = false;
+  }
+
+  function onPointerMove(event) {
+    if (!pointerStart || pointerDragged) return;
+    const dx = Math.abs(event.clientX - pointerStart.x);
+    const dy = Math.abs(event.clientY - pointerStart.y);
+    if (dx > 6 || dy > 6) pointerDragged = true;
+  }
+
+  function onPointerEnd() {
+    // click 紧跟在 pointerup 之后同步派发；等这一轮事件结束后再清坐标，
+    // 避免之后键盘激活或脚本 click（0,0 坐标）被误判成拖拽
+    setTimeout(() => {
+      pointerStart = null;
+      pointerDragged = false;
+    }, 0);
   }
 
   /**
@@ -101,8 +120,16 @@
    */
   function onClick(event) {
     if (!enabled) return;
-    if (isAllowed(event)) return;
-    if (wasDrag(event)) return;
+    if (isAllowed(event)) {
+      pointerStart = null;
+      pointerDragged = false;
+      return;
+    }
+    const drag = wasDrag(event);
+    // 每次 click 后清掉 pointer 状态，键盘触发的 click 不会沿用上一次按下的坐标
+    pointerStart = null;
+    pointerDragged = false;
+    if (drag) return;
     if (!isInteractive(event)) return;
 
     event.preventDefault();
@@ -135,6 +162,9 @@
     bound = true;
     // passive 只用于记录坐标，不调用 preventDefault
     document.addEventListener('pointerdown', onPointerDown, { capture: true, passive: true });
+    document.addEventListener('pointermove', onPointerMove, { capture: true, passive: true });
+    document.addEventListener('pointerup', onPointerEnd, { capture: true, passive: true });
+    document.addEventListener('pointercancel', onPointerEnd, { capture: true, passive: true });
     document.addEventListener('mousedown', onMouseDown, true);
     document.addEventListener('click', onClick, true);
     document.addEventListener('auxclick', onClick, true);

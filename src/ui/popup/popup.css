@@ -303,6 +303,11 @@ body {
   outline-offset: 2px;
 }
 
+/* 作者样式里的 display 会覆盖 UA 的 [hidden] 规则，这里统一兜底 */
+[hidden] {
+  display: none !important;
+}
+
 .actions {
   display: flex;
   gap: 8px;

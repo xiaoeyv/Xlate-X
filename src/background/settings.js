@@ -7,6 +7,14 @@
   const CLT = globalThis.CLT;
   const STORAGE_KEY = 'settings';
 
+  /** 区间整数校验：旧下拉选项的最小/最大值定义安全边界，同时允许区间内自定义整数 */
+  function withinIntegerRange(value, options) {
+    if (!Number.isInteger(value)) return false;
+    const min = Math.min(...options);
+    const max = Math.max(...options);
+    return value >= min && value <= max;
+  }
+
   /** 字段级白名单校验：非法值直接丢弃，不写入 storage */
   const FIELD_VALIDATORS = {
     language: (v) => v === 'en' || v === 'zh',
@@ -14,12 +22,13 @@
     sourceLang: (v) => v === 'auto' || (typeof v === 'string' && CLT.LANGUAGES.some((item) => item.code === v)),
     theme: (v) => v === 'auto' || v === 'light' || v === 'dark',
     dynamicContent: (v) => typeof v === 'boolean',
-    pageBudgetUnits: (v) => Number.isInteger(v) && CLT.LIMITS.PAGE_BUDGET_UNIT_OPTIONS.includes(v),
+    pageBudgetEnabled: (v) => typeof v === 'boolean',
+    pageBudgetUnits: (v) => withinIntegerRange(v, CLT.LIMITS.PAGE_BUDGET_UNIT_OPTIONS),
     cacheEnabled: (v) => typeof v === 'boolean',
     cacheMaxEntries: (v) => Number.isInteger(v) && CLT.LIMITS.CACHE_MAX_ENTRY_OPTIONS.includes(v),
     rateLimitEnabled: (v) => typeof v === 'boolean',
-    rateLimitRefill: (v) => Number.isInteger(v) && CLT.LIMITS.ENGINE_BUCKET_REFILL_OPTIONS.includes(v),
-    rateLimitCapacity: (v) => Number.isInteger(v) && CLT.LIMITS.ENGINE_BUCKET_CAPACITY_OPTIONS.includes(v),
+    rateLimitRefill: (v) => withinIntegerRange(v, CLT.LIMITS.ENGINE_BUCKET_REFILL_OPTIONS),
+    rateLimitCapacity: (v) => withinIntegerRange(v, CLT.LIMITS.ENGINE_BUCKET_CAPACITY_OPTIONS),
     defaultMode: (v) => v === 'bilingual' || v === 'immersive',
     translateIframes: (v) => typeof v === 'boolean',
     autoPrompt: (v) => typeof v === 'boolean',
@@ -33,6 +42,10 @@
       return { applied, rejected };
     }
     for (const [key, value] of Object.entries(partial)) {
+      if (!Object.prototype.hasOwnProperty.call(FIELD_VALIDATORS, key)) {
+        rejected.push({ key, reason: 'unknown-key' });
+        continue;
+      }
       const validator = FIELD_VALIDATORS[key];
       if (!validator) {
         rejected.push({ key, reason: 'unknown-key' });

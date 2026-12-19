@@ -23,6 +23,11 @@ function makeTextNode(value, parent) {
     isConnected: true,
     get parentElement() {
       return this.parentNode && this.parentNode.nodeType === 1 ? this.parentNode : null;
+    },
+    getRootNode() {
+      let node = this;
+      while (node.parentNode) node = node.parentNode;
+      return node;
     }
   };
 }
@@ -100,6 +105,14 @@ class FakeElement {
     return this.parentNode && this.parentNode.nodeType === 1 ? this.parentNode : null;
   }
 
+  get id() {
+    return this.getAttribute('id') || '';
+  }
+
+  set id(value) {
+    this.setAttribute('id', value);
+  }
+
   get textContent() {
     return this.childNodes
       .map((node) => (node.nodeType === 3 ? node.nodeValue : node.textContent))
@@ -130,6 +143,20 @@ class FakeElement {
     if (index >= 0) this.parentNode.childNodes.splice(index, 1);
     this.parentNode = null;
     this.markDisconnected();
+  }
+
+  removeChild(child) {
+    const index = this.childNodes.indexOf(child);
+    if (index >= 0) this.childNodes.splice(index, 1);
+    child.parentNode = null;
+    child.isConnected = false;
+    return child;
+  }
+
+  getRootNode() {
+    let node = this;
+    while (node.parentNode) node = node.parentNode;
+    return node;
   }
 
   get nextSibling() {
@@ -234,7 +261,7 @@ class FakeDocument {
   }
 
   getElementById(id) {
-    return this.body.find((node) => node.getAttribute('id') === id, [])[0] || null;
+    return this.documentElement.find((node) => node.getAttribute('id') === id, [])[0] || null;
   }
 
   /** 支持标签名 / [attr] / [attr="value"] / [attr*="value"] / .class（逗号分隔） */
@@ -448,6 +475,8 @@ function check(name, cond, actual) {
 
 function resetPage() {
   document.body.childNodes = [];
+  document.head.childNodes = [];
+  document.documentElement.removeAttribute('lang');
   state.translateCalls = 0;
   state.texts = [];
   state.pairs = [];
@@ -2019,9 +2048,8 @@ function translationNodesIn(element) {
     },
     dispose: async () => true
   };
-  document.documentElement.setAttribute('lang', 'id-ID');
-
   resetPage();
+  document.documentElement.setAttribute('lang', 'id-ID');
   document.body.appendChild(new FakeElement('p', { text: 'Tokopedia merupakan situs jual beli online.' }));
   translator = new CLT.content.PageTranslator();
   await translator.start({ source: 'auto', target: 'zh-Hans', dynamic: false, mode: 'bilingual' });
@@ -3654,6 +3682,12 @@ function translationNodesIn(element) {
     document.head.children.filter((node) => node.id === 'clt-page-style').length > styleBefore,
     document.head.children.map((node) => node.id)
   );
+  CLT.pageStyles.inject();
+  check(
+    '重复注入样式不会产生重复节点',
+    document.head.children.filter((node) => node.id === 'clt-page-style').length === 1,
+    document.head.children.map((node) => node.id)
+  );
 
   const detectSamples = [];
   const dynamicResolveSource = CLT.detector.resolveSource;
@@ -3782,6 +3816,37 @@ function translationNodesIn(element) {
   } finally {
     delete document.hidden;
     delete sandbox.requestAnimationFrame;
+  }
+
+  /* 41c. 可见时排入 rAF、回调前切到后台（rAF 被挂起）时，兜底定时器继续推进写入 */
+  resetPage();
+  const interruptWriter = new CLT.pageWriter.FrameWriter({ budgetMs: 0, now: () => 0 });
+  let interruptRuns = 0;
+  let cancelledFrame = null;
+  sandbox.requestAnimationFrame = () => 77;
+  sandbox.cancelAnimationFrame = (id) => {
+    cancelledFrame = id;
+  };
+  document.hidden = false;
+  try {
+    interruptWriter.push(() => {
+      interruptRuns += 1;
+    });
+    document.hidden = true;
+    check('前置：rAF 已排入但未被调用', interruptRuns === 0 && interruptWriter.pending === 1);
+    const interrupted = await waitFor(
+      () => interruptRuns === 1 && interruptWriter.pending === 0 && cancelledFrame === 77,
+      1500
+    );
+    check(
+      'rAF 回调前标签页隐藏时兜底定时器推进写入',
+      interrupted && interruptRuns === 1 && interruptWriter.pending === 0 && cancelledFrame === 77,
+      { runs: interruptRuns, pending: interruptWriter.pending, cancelledFrame }
+    );
+  } finally {
+    delete document.hidden;
+    delete sandbox.requestAnimationFrame;
+    delete sandbox.cancelAnimationFrame;
   }
 
   /* 42. 动态根超限：合并到公共祖先而不是丢掉最早到达的节点 */
@@ -4685,6 +4750,9 @@ function translationNodesIn(element) {
       child.isConnected = false;
       return child;
     }
+    getRootNode() {
+      return this;
+    }
     find(predicate, out) {
       for (const kid of this.children) {
         if (predicate(kid)) out.push(kid);
@@ -5020,6 +5088,345 @@ function translationNodesIn(element) {
       document.querySelectorAll('[data-clt="tr"]').length === 0 &&
       translator.snapshot().stats.inplace === 2,
     { button: immBtn.textContent, link: immLink.textContent, stats: translator.snapshot().stats }
+  );
+  translator.restore();
+
+  /* 回归：控件区里的 input/textarea placeholder 也要被收集 */
+  resetPage();
+  const controlHeader = new FakeElement('header');
+  const nestedInput = new FakeElement('input');
+  nestedInput.setAttribute('placeholder', 'Search docs');
+  controlHeader.appendChild(nestedInput);
+  document.body.appendChild(controlHeader);
+  const nestedAttrUnits = CLT.pageCollector.collect(controlHeader, { mode: 'bilingual' }).units;
+  check(
+    '控件区内嵌 input 的 placeholder 被收集',
+    nestedAttrUnits.some((unit) => unit.attr === 'placeholder' && unit.el === nestedInput && unit.text === 'Search docs'),
+    nestedAttrUnits.map((unit) => ({ mode: unit.mode, text: unit.text }))
+  );
+
+  /* 回归：translate=no 里的中间包装层不阻断更深处的 translate=yes */
+  resetPage();
+  const optOutOuter = new FakeElement('div');
+  optOutOuter.setAttribute('translate', 'no');
+  const optOutWrapper = new FakeElement('div');
+  const optOutYes = new FakeElement('p', { text: 'Translate this nested paragraph.' });
+  optOutYes.setAttribute('translate', 'yes');
+  optOutOuter.appendChild(optOutWrapper);
+  optOutWrapper.appendChild(optOutYes);
+  document.body.appendChild(optOutOuter);
+  const optOutUnits = CLT.pageCollector.collect(optOutOuter, { mode: 'bilingual' }).units;
+  check(
+    'translate=no 中间包装层下的 translate=yes 仍可翻译',
+    optOutUnits.some((unit) => unit.el === optOutYes && unit.text.includes('Translate this nested paragraph')),
+    optOutUnits.map((unit) => unit.text)
+  );
+
+  /* 回归：整句组模型丢文本片段时不能把页面原文清空 */
+  resetPage();
+  const emptyFragP = new FakeElement('p');
+  const fragBefore = makeTextNode('Click ', emptyFragP);
+  const fragCode = new FakeElement('code', { text: 'npm install' });
+  const fragAfter = makeTextNode(' now.', emptyFragP);
+  emptyFragP.appendChild(fragBefore);
+  emptyFragP.appendChild(fragCode);
+  emptyFragP.appendChild(fragAfter);
+  document.body.appendChild(emptyFragP);
+  state.translateImpl = () => '\uE1001\uE101';
+  translator = new CLT.content.PageTranslator();
+  await translator.start({ source: 'en', target: 'zh-Hans', dynamic: false, mode: 'immersive', merge: false });
+  await waitIdle(translator);
+  check(
+    '整句组缺片段时保留非空原文，不清空页面文字',
+    fragBefore.nodeValue === 'Click ' && fragAfter.nodeValue === ' now.' && fragCode.textContent === 'npm install',
+    { before: fragBefore.nodeValue, after: fragAfter.nodeValue, code: fragCode.textContent }
+  );
+  state.translateImpl = null;
+
+  /* 回归：共用文字的目标语言（ru/uk）恢复同语言早退，同时不把乌克兰语误判成俄语 */
+  resetPage();
+  document.documentElement.setAttribute('lang', 'ru');
+  document.body.appendChild(new FakeElement('p', { text: 'Привет мир, это русский текст для проверки страницы.' }));
+  const savedDetectorForRu = CLT.detector;
+  let ruDetectorCalls = 0;
+  CLT.detector = {
+    async resolveSource() {
+      ruDetectorCalls += 1;
+      return { ok: false, error: { code: 'E_INTERNAL', message: '不应调用检测器' } };
+    },
+    async dispose() {
+      return true;
+    }
+  };
+  try {
+    translator = new CLT.content.PageTranslator();
+    const ruStarted = await translator.start({ source: 'auto', target: 'ru', dynamic: false, mode: 'bilingual', merge: false });
+    await waitIdle(translator);
+    const ruSnap = translator.snapshot();
+    check(
+      '目标 ru 的俄语页面（html lang=ru）走 same-language 早退且不调用检测器',
+      ruStarted.ok && ruSnap.note === 'same-language' && ruDetectorCalls === 0,
+      { note: ruSnap.note, detectorCalls: ruDetectorCalls }
+    );
+    translator.restore();
+  } finally {
+    CLT.detector = savedDetectorForRu;
+  }
+
+  resetPage();
+  document.documentElement.setAttribute('lang', 'uk');
+  const ukPara = new FakeElement('p', { text: 'Привіт світ, це український текст для перекладу.' });
+  document.body.appendChild(ukPara);
+  translator = new CLT.content.PageTranslator();
+  await translator.start({ source: 'auto', target: 'ru', dynamic: false, mode: 'bilingual', merge: false });
+  await waitIdle(translator);
+  check(
+    '目标 ru 的乌克兰语页面（html lang=uk）按 uk 源语言翻译而非跳过',
+    hasTranslationAfter(ukPara) && state.pairs.some((pair) => pair.source === 'uk' && pair.target === 'ru'),
+    { translated: hasTranslationAfter(ukPara), pairs: state.pairs }
+  );
+  translator.restore();
+
+  /* 回归：外语内联片段的检测模型缺失时记录缺失模型且不重复尝试 */
+  resetPage();
+  document.documentElement.setAttribute('lang', 'zh-CN');
+  const mixedZhPara = new FakeElement('p');
+  mixedZhPara.appendChild(makeTextNode('这是一段足够长的中文正文内容，用来保证段落被判定为中文。 ', mixedZhPara));
+  mixedZhPara.appendChild(new FakeElement('a', { text: 'English link one' }));
+  mixedZhPara.appendChild(makeTextNode(' 中间中文 ', mixedZhPara));
+  mixedZhPara.appendChild(new FakeElement('a', { text: 'Another English link' }));
+  document.body.appendChild(mixedZhPara);
+  document.body.appendChild(new FakeElement('p', { text: 'This English paragraph forces the page into translation mode.' }));
+  const savedDetectorForMissing = CLT.detector;
+  let missingDetectorCalls = 0;
+  CLT.detector = {
+    async resolveSource() {
+      missingDetectorCalls += 1;
+      return { ok: false, error: { code: 'E_NEED_USER_GESTURE', message: '语言模型尚未下载' } };
+    },
+    async dispose() {
+      return true;
+    }
+  };
+  try {
+    translator = new CLT.content.PageTranslator();
+    await translator.start({ source: 'auto', target: 'zh-Hans', dynamic: false, mode: 'bilingual', merge: false });
+    await waitIdle(translator);
+    const missingSnap = translator.snapshot();
+    check(
+      '外语内联片段检测模型缺失时记录缺失模型并进入激活提示',
+      missingSnap.missingModels.some((model) => model.kind === 'detector') &&
+        missingSnap.needsPageActivation === true,
+      { missingModels: missingSnap.missingModels, activation: missingSnap.needsPageActivation, note: missingSnap.note }
+    );
+    check(
+      '检测模型不可用后不再对每个外语片段重复尝试',
+      missingDetectorCalls === 1,
+      missingDetectorCalls
+    );
+    translator.restore();
+  } finally {
+    CLT.detector = savedDetectorForMissing;
+  }
+
+  /* 回归：restart 时延迟执行的旧 restore 不能删除新注入的样式 */
+  resetPage();
+  document.documentElement.setAttribute('lang', 'en');
+  const raceParas = [];
+  for (let i = 0; i < 10; i += 1) {
+    const paragraph = new FakeElement('p', { text: `Restart race paragraph number ${i} with enough text.` });
+    document.body.appendChild(paragraph);
+    raceParas.push(paragraph);
+  }
+  const raceFrames = [];
+  sandbox.requestAnimationFrame = (callback) => {
+    raceFrames.push(callback);
+    return raceFrames.length;
+  };
+  sandbox.cancelAnimationFrame = () => {};
+  try {
+    translator = new CLT.content.PageTranslator();
+    await translator.start({ source: 'en', target: 'zh-Hans', dynamic: false, mode: 'bilingual', merge: false });
+    await waitIdle(translator);
+    let raceGuard = 0;
+    while (raceFrames.length && raceGuard < 200) {
+      const cb = raceFrames.shift();
+      cb();
+      raceGuard += 1;
+    }
+    check('前置：首批译文节点已落盘', raceParas.every(hasTranslationAfter), raceParas.map(hasTranslationAfter));
+    await translator.start({ source: 'en', target: 'zh-Hans', dynamic: false, mode: 'bilingual', merge: false, restart: true });
+    await waitIdle(translator);
+    raceGuard = 0;
+    while (raceFrames.length && raceGuard < 300) {
+      const cb = raceFrames.shift();
+      cb();
+      raceGuard += 1;
+    }
+    const raceStyleCount = document.head.children.filter((node) => node.id === 'clt-page-style').length;
+    check('restart 后延迟的旧 restore 不会移除新注入的样式节点', raceStyleCount === 1, raceStyleCount);
+    translator.restore();
+  } finally {
+    delete sandbox.requestAnimationFrame;
+    delete sandbox.cancelAnimationFrame;
+  }
+
+  /* 回归：内置元素迟挂 shadowRoot 可被发现；候选独立限量并会过期清理 */
+  resetPage();
+  document.documentElement.setAttribute('lang', 'en');
+  sandbox.MutationObserver = FakeMutationObserver;
+  try {
+    translator = new CLT.content.PageTranslator();
+    await translator.start({ source: 'en', target: 'zh-Hans', dynamic: true, mode: 'bilingual', merge: false });
+    await waitIdle(translator);
+    const builtinShadowHost = new FakeElement('div');
+    document.body.appendChild(builtinShadowHost);
+    translator.onMutations([{ type: 'childList', target: document.body, addedNodes: [builtinShadowHost], removedNodes: [] }]);
+    check(
+      '内置元素宿主进入独立候选表且不占用自定义元素名额',
+      translator.builtInShadowCandidates.has(builtinShadowHost) && !translator.shadowCandidates.has(builtinShadowHost),
+      { builtin: translator.builtInShadowCandidates.size, custom: translator.shadowCandidates.size }
+    );
+    const builtinRoot = new LateShadowRoot();
+    builtinRoot.host = builtinShadowHost;
+    builtinShadowHost.shadowRoot = builtinRoot;
+    const builtinTitle = new FakeElement('p', { text: 'Built-in shadow host content.' });
+    builtinRoot.appendChild(builtinTitle);
+    const builtinAdopted = translator.sweepShadowCandidates();
+    check(
+      '内置元素迟挂 shadowRoot 被发现并补挂监听',
+      builtinAdopted >= 1 &&
+        translator.observer.targets.some((entry) => entry.target === builtinRoot) &&
+        !translator.builtInShadowCandidates.has(builtinShadowHost),
+      { adopted: builtinAdopted, observes: translator.observer.targets.length }
+    );
+    const builtinTranslated = await waitFor(() => hasTranslationAfter(builtinTitle), 3000);
+    check(
+      '内置元素 shadow 内容被补翻',
+      builtinTranslated && builtinTitle.nextElementSibling.textContent === '译:Built-in shadow host content.',
+      builtinTitle.nextElementSibling && builtinTitle.nextElementSibling.textContent
+    );
+
+    const staleBuiltin = new FakeElement('div');
+    document.body.appendChild(staleBuiltin);
+    translator.trackShadowCandidate(staleBuiltin);
+    translator.builtInShadowCandidates.set(staleBuiltin, { expiresAt: Date.now() - 1, dynamic: false });
+    translator.sweepShadowCandidates();
+    check('过期的内置 shadow 候选会被清理', !translator.builtInShadowCandidates.has(staleBuiltin));
+    for (const host of Array.from(translator.builtInShadowCandidates.keys())) {
+      const meta = translator.builtInShadowCandidates.get(host);
+      translator.builtInShadowCandidates.set(host, {
+        expiresAt: Date.now() - 1,
+        dynamic: !!(meta && meta.dynamic)
+      });
+    }
+    translator.sweepShadowCandidates();
+    check(
+      '内置候选全部过期后不再保留候选（轮询条件不再成立）',
+      !translator.hasShadowCandidates() && translator.builtInShadowCandidates.size === 0,
+      { builtin: translator.builtInShadowCandidates.size, custom: translator.shadowCandidates.size }
+    );
+
+    translator.builtInShadowCandidates.clear();
+    const staticBuiltins = [];
+    for (let i = 0; i < 30; i += 1) {
+      const host = new FakeElement('div');
+      translator.trackShadowCandidate(host, { static: true });
+      staticBuiltins.push(host);
+    }
+    check(
+      '静态内置 shadow 候选仍受 25 个硬上限约束',
+      translator.builtInShadowCandidates.size === 25,
+      translator.builtInShadowCandidates.size
+    );
+    const dynamicBuiltin = new FakeElement('div');
+    translator.trackShadowCandidate(dynamicBuiltin);
+    check(
+      '动态内置候选替换最老静态候选且不突破硬上限',
+      translator.builtInShadowCandidates.has(dynamicBuiltin) &&
+        !translator.builtInShadowCandidates.has(staticBuiltins[0]) &&
+        translator.builtInShadowCandidates.size === 25,
+      {
+        size: translator.builtInShadowCandidates.size,
+        dynamic: translator.builtInShadowCandidates.has(dynamicBuiltin),
+        oldest: translator.builtInShadowCandidates.has(staticBuiltins[0])
+      }
+    );
+
+    const lateCustom = new FakeElement('my-late-widget');
+    document.body.appendChild(lateCustom);
+    for (let i = 0; i < 30; i += 1) translator.trackShadowCandidate(new FakeElement('div'));
+    translator.trackShadowCandidate(lateCustom);
+    check(
+      '内置候选满额后仍可登记自定义元素候选',
+      translator.builtInShadowCandidates.size <= 25 && translator.shadowCandidates.has(lateCustom),
+      { builtin: translator.builtInShadowCandidates.size, custom: translator.shadowCandidates.has(lateCustom) }
+    );
+    translator.restore();
+    check(
+      'restore 清理内置 shadow 候选表',
+      translator.builtInShadowCandidates.size === 0 && translator.shadowCandidates.size === 0,
+      { builtin: translator.builtInShadowCandidates.size, custom: translator.shadowCandidates.size }
+    );
+  } finally {
+    delete sandbox.MutationObserver;
+  }
+
+  /* 回归：translate=no 内只有 translate=yes 子树收集属性，兄弟分支不泄漏 */
+  resetPage();
+  const optAttrHeader = new FakeElement('header');
+  const optAttrOff = new FakeElement('span');
+  optAttrOff.setAttribute('translate', 'no');
+  const secretAttr = new FakeElement('span', { text: 'secret' });
+  secretAttr.setAttribute('title', 'Secret tooltip');
+  const shownAttr = new FakeElement('span', { text: 'shown' });
+  shownAttr.setAttribute('translate', 'yes');
+  shownAttr.setAttribute('title', 'Shown tooltip');
+  optAttrOff.appendChild(secretAttr);
+  optAttrOff.appendChild(shownAttr);
+  optAttrHeader.appendChild(optAttrOff);
+  document.body.appendChild(optAttrHeader);
+  const optAttrTitles = CLT.pageCollector
+    .collect(optAttrHeader, { mode: 'bilingual' })
+    .units.filter((unit) => unit.attr === 'title')
+    .map((unit) => unit.text);
+  check(
+    'translate=no 兄弟分支的属性不被误翻，translate=yes 子树仍收集',
+    optAttrTitles.includes('Shown tooltip') && !optAttrTitles.includes('Secret tooltip'),
+    optAttrTitles
+  );
+
+  /* 回归：关闭段落上限时下发的无上限占位可被页面翻译接受且不截断 */
+  resetPage();
+  document.documentElement.setAttribute('lang', 'en');
+  const unlimitedPara = new FakeElement('p', { text: 'Unlimited budget paragraph should translate normally.' });
+  document.body.appendChild(unlimitedPara);
+  const unlimited = CLT.LIMITS.PAGE_BUDGET_UNLIMITED;
+  translator = new CLT.content.PageTranslator();
+  await translator.start({
+    source: 'en',
+    target: 'zh-Hans',
+    dynamic: false,
+    mode: 'bilingual',
+    merge: false,
+    maxUnits: unlimited,
+    maxChars: unlimited,
+    maxDynamicUnits: unlimited
+  });
+  await waitIdle(translator);
+  check(
+    '无上限预算被页面翻译接受且不截断',
+    translator.maxUnits === unlimited &&
+      translator.maxChars === unlimited &&
+      translator.maxDynamicUnits === unlimited &&
+      translator.snapshot().stats.truncated === false &&
+      hasTranslationAfter(unlimitedPara),
+    {
+      maxUnits: translator.maxUnits,
+      maxChars: translator.maxChars,
+      maxDynamicUnits: translator.maxDynamicUnits,
+      truncated: translator.snapshot().stats.truncated
+    }
   );
   translator.restore();
 

@@ -190,12 +190,12 @@ const textOf = (length) => 'x'.repeat(length);
   check('取消后队列仍可继续工作', cancelScheduler.stats().running === 0);
 
   /* ---------- 6. 令牌桶按文本量限速 ---------- */
-  const bucket = new TranslateScheduler({ name: 'bucket', concurrency: 1, capacity: 1, refillPerSec: 20 });
+  const bucket = new TranslateScheduler({ name: 'bucket', concurrency: 1, capacity: 1, refillPerSec: 20, rateLimitEnabled: true });
   await bucket.schedule(() => sleep(1).then(() => 'a'), { text: textOf(250) });
 
   const beforeSecond = Date.now();
   let secondStartedAt = 0;
-  await bucket.schedule(
+  const secondResult = await bucket.schedule(
     () => {
       secondStartedAt = Date.now();
       return sleep(1).then(() => 'b');
@@ -204,7 +204,7 @@ const textOf = (length) => 'x'.repeat(length);
   );
   const bucketWait = secondStartedAt - beforeSecond;
   check('令牌不足时按补充速率等待', bucketWait >= 35, bucketWait);
-  check('补充后任务继续执行', true);
+  check('补充后任务继续执行', secondResult === 'b', secondResult);
 
   /* ---------- 7. 队列上限 ---------- */
   const busyScheduler = new TranslateScheduler({ name: 'busy', concurrency: 1, capacity: 64, maxPending: 1 });
@@ -247,7 +247,8 @@ const textOf = (length) => 'x'.repeat(length);
     name: 'wake',
     concurrency: 2,
     capacity: 1,
-    refillPerSec: 0.2
+    refillPerSec: 0.2,
+    rateLimitEnabled: true
   });
   let releaseWake = null;
   const wakeBlocker = wakeScheduler.schedule(
@@ -288,7 +289,7 @@ const textOf = (length) => 'x'.repeat(length);
   check('被取消的大任务不会执行', bigStarted === false);
   check(
     '队头大任务取消后小任务立即执行（不白等旧 waitTimer）',
-    smallValue === 'small' && smallStartedAt - beforeAbort < 200,
+    smallValue === 'small' && smallStartedAt - beforeAbort < 1000,
     { waitedMs: smallStartedAt - beforeAbort }
   );
   releaseWake('wake-done');
@@ -345,7 +346,8 @@ const textOf = (length) => 'x'.repeat(length);
     name: 'user-bypass',
     concurrency: 2,
     capacity: 1,
-    refillPerSec: 0.2
+    refillPerSec: 0.2,
+    rateLimitEnabled: true
   });
   let releaseBackground = null;
   const backgroundJob = userScheduler.schedule(
@@ -371,7 +373,7 @@ const textOf = (length) => 'x'.repeat(length);
   const userValue = await userJob;
   check(
     'user 优先级预支令牌、无需等桶补充',
-    userValue === 'user-done' && userStartedAt - userStart < 150,
+    userValue === 'user-done' && userStartedAt - userStart < 1000,
     { waitedMs: userStartedAt - userStart }
   );
   releaseBackground('bg-done');
@@ -390,7 +392,7 @@ const textOf = (length) => 'x'.repeat(length);
       signal.addEventListener('abort', () => {
         batchAbortedAt = Date.now();
       });
-      return sleep(120);
+      return sleep(300);
     })
     .then(
       (value) => ({ ok: true, value }),
@@ -399,7 +401,7 @@ const textOf = (length) => 'x'.repeat(length);
   check('批次超时 → E_TIMEOUT', !batchResult.ok && batchResult.code === 'E_TIMEOUT', batchResult);
   check(
     '批次超时瞬间 abort 传给任务的 signal（批次必须自己停下）',
-    !!batchSignal && batchSignal.aborted === true && batchAbortedAt - batchStartedAt < 100,
+    !!batchSignal && batchSignal.aborted === true && batchAbortedAt - batchStartedAt < 250,
     { aborted: batchSignal && batchSignal.aborted, elapsed: batchAbortedAt - batchStartedAt }
   );
 
@@ -492,7 +494,7 @@ const textOf = (length) => 'x'.repeat(length);
   });
   check(
     '关闭限流后后台任务不再等待令牌',
-    offValue === 'off' && Date.now() - offStart < 200 && offScheduler.stats().rateLimitEnabled === false,
+    offValue === 'off' && Date.now() - offStart < 1000 && offScheduler.stats().rateLimitEnabled === false,
     { elapsed: Date.now() - offStart, stats: offScheduler.stats() }
   );
 

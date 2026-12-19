@@ -17,7 +17,7 @@
   const errs = CLT.engineErrors;
   const lang = CLT.lang;
 
-  /** pairKey -> { promise, apiSource, apiTarget } */
+  /** pairKey -> { key, promise, apiSource, apiTarget, detached, waiters } */
   const pool = new Map();
 
   const queue =
@@ -163,13 +163,75 @@
    * 后一个请求复用它时就直接拿到 E_CANCELLED（浮层显示「操作已取消」）。
    * 取消只作用于单次 translate 调用；创建的兜底是超时与 dispose()。
    */
+  /**
+   * 等待一个共享创建任务：每个调用方各自计时，超时只让当前调用方失败，
+   * 不破坏仍在等待的其他调用方。池占位被超时清掉后，创建成功时若没有更新的占位
+   * 会把已解析的 entry 放回池中复用；若已有更新占位且无人等待则销毁迟到实例。
+   */
+  function waitForCreate(entry, timeoutMs) {
+    entry.waiters += 1;
+    let settled = false;
+    const release = () => {
+      if (settled) return;
+      settled = true;
+      entry.waiters = Math.max(0, entry.waiters - 1);
+    };
+    return new Promise((resolve, reject) => {
+      let timer = null;
+      if (Number.isInteger(timeoutMs) && timeoutMs > 0) {
+        timer = setTimeout(() => {
+          release();
+          // 仍有其他等待者时保留池占位，避免重复 create；只有最后一个等待者超时才作废占位
+          if (entry.waiters === 0 && pool.get(entry.key) === entry) {
+            pool.delete(entry.key);
+            entry.detached = true;
+          }
+          reject(
+            errs.create(
+              ERROR_CODES.TIMEOUT,
+              { stage: 'create', key: entry.key },
+              '模型加载超时，请重试'
+            )
+          );
+        }, timeoutMs);
+      }
+
+      entry.promise.then(
+        (value) => {
+          if (timer) clearTimeout(timer);
+          release();
+          resolve(value);
+        },
+        (error) => {
+          if (timer) clearTimeout(timer);
+          release();
+          reject(error);
+        }
+      );
+    });
+  }
+
   function ensureTranslator(pair, options) {
     const opts = options || {};
     const resolved = resolvePair(pair);
     const existing = pool.get(resolved.key);
     if (existing) {
-      return { key: resolved.key, pair: resolved.ui, promise: existing.promise, reused: true };
+      return {
+        key: resolved.key,
+        pair: resolved.ui,
+        promise: waitForCreate(existing, opts.timeoutMs),
+        reused: true
+      };
     }
+
+    const entry = {
+      key: resolved.key,
+      promise: null,
+      apiSource: resolved.apiSource,
+      apiTarget: resolved.apiTarget,
+      detached: false,
+      waiters: 0
+    };
 
     const task = (async () => {
       assertUsable();
@@ -190,10 +252,20 @@
             : undefined
       });
       counters.created += 1;
+      if (entry.detached) {
+        if (!pool.has(resolved.key)) {
+          pool.set(resolved.key, entry);
+          entry.detached = false;
+        } else if (entry.waiters === 0) {
+          CLT.aiApi.destroy(instance);
+          counters.destroyed += 1;
+        }
+      }
       return instance;
     })().catch(async (err) => {
-      // 创建失败必须把池里的占位清掉，否则后续调用会一直复用这个失败的 Promise
-      pool.delete(resolved.key);
+      // 创建失败必须把池里的占位清掉，否则后续调用会一直复用这个失败的 Promise；
+      // 只清自己的占位，避免迟到的旧失败误删重试后新建的实例。
+      if (pool.get(resolved.key) === entry) pool.delete(resolved.key);
 
       // NotSupportedError 可能是「设备不支持这个语言对」，也可能是浏览器层面的能力被禁用
       // （如 Permissions-Policy）。再探一次 availability 只用于错误分类，
@@ -223,41 +295,16 @@
       );
     });
 
-    pool.set(resolved.key, {
-      promise: task,
-      apiSource: resolved.apiSource,
-      apiTarget: resolved.apiTarget
-    });
+    entry.promise = task;
+    pool.set(resolved.key, entry);
 
     // 页面内创建实例不该无限等待：卡住时清掉占位，让下一次调用可以重建
-    let promise = task;
-    if (Number.isInteger(opts.timeoutMs) && opts.timeoutMs > 0) {
-      promise = new Promise((resolve, reject) => {
-        const timer = setTimeout(() => {
-          pool.delete(resolved.key);
-          reject(
-            errs.create(
-              ERROR_CODES.TIMEOUT,
-              { stage: 'create', key: resolved.key },
-              '模型加载超时，请重试'
-            )
-          );
-        }, opts.timeoutMs);
-
-        task.then(
-          (value) => {
-            clearTimeout(timer);
-            resolve(value);
-          },
-          (error) => {
-            clearTimeout(timer);
-            reject(error);
-          }
-        );
-      });
-    }
-
-    return { key: resolved.key, pair: resolved.ui, promise, reused: false };
+    return {
+      key: resolved.key,
+      pair: resolved.ui,
+      promise: waitForCreate(entry, opts.timeoutMs),
+      reused: false
+    };
   }
 
   /**

@@ -31,11 +31,62 @@ sandbox.globalThis = sandbox;
 sandbox.window = sandbox;
 sandbox.self = sandbox;
 sandbox.chrome = { runtime: { id: 'test', sendMessage: async () => ({ ok: true, data: {} }) } };
+
+const metaRecords = [
+  { key: 'v1|en|zh|b', src: 'en', tgt: 'zh', bytes: 100, lastUsedAt: 300 },
+  { key: 'v1|en|zh|a', src: 'en', tgt: 'zh', bytes: 100, lastUsedAt: 100 },
+  { key: 'v1|en|zh|c', src: 'en', tgt: 'zh', bytes: 100, lastUsedAt: 200 }
+];
+sandbox.indexedDB = {
+  open() {
+    const request = {};
+    const db = {
+      objectStoreNames: { contains: () => true },
+      createObjectStore: () => {},
+      transaction() {
+        const tx = {};
+        tx.objectStore = () => ({
+          openCursor() {
+            const cursorRequest = {};
+            let index = 0;
+            const emit = () => {
+              if (index < metaRecords.length) {
+                const value = metaRecords[index];
+                index += 1;
+                cursorRequest.result = {
+                  value,
+                  continue() {
+                    Promise.resolve().then(emit);
+                  }
+                };
+              } else {
+                cursorRequest.result = null;
+                Promise.resolve().then(() => {
+                  if (typeof tx.oncomplete === 'function') tx.oncomplete();
+                });
+              }
+              if (typeof cursorRequest.onsuccess === 'function') cursorRequest.onsuccess();
+            };
+            Promise.resolve().then(emit);
+            return cursorRequest;
+          }
+        });
+        return tx;
+      }
+    };
+    Promise.resolve().then(() => {
+      request.result = db;
+      if (typeof request.onsuccess === 'function') request.onsuccess();
+    });
+    return request;
+  }
+};
 vm.createContext(sandbox);
 
 for (const file of [
   'src/shared/constants.js',
   'src/shared/messages.js',
+  'src/background/cache/idb.js',
   'src/background/cache/cache-store.js',
   'src/content/cache-client.js'
 ]) {
@@ -103,6 +154,54 @@ function check(name, cond, actual) {
 
   doomed = logic.pickEvictions(records, { maxEntries: 0, maxBytes: 0 });
   check('上限为 0 时全部淘汰', doomed.length === 10, doomed.length);
+
+  /* ---------- 4b. scanMeta 排序与原型安全命中 ---------- */
+  const meta = await CLT.idb.scanMeta('translations');
+  check(
+    'scanMeta 按 lastUsedAt 升序返回（供 LRU 淘汰）',
+    meta.map((record) => record.key).join(',') === 'v1|en|zh|a,v1|en|zh|c,v1|en|zh|b',
+    meta.map((record) => record.key)
+  );
+
+  const savedIdb = CLT.idb;
+  const hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
+  CLT.idb = {
+    async getMany(_store, keys) {
+      return [
+        { key: keys[0], translation: 'ctor', bytes: 10 },
+        null,
+        { key: keys[2], translation: 'proto', bytes: 10 },
+        { key: keys[3], translation: 'normal', bytes: 10 }
+      ];
+    },
+    async putMany() {
+      return 0;
+    }
+  };
+  try {
+    const hitResult = await CLT.bg.cache.getMany({
+      src: 'en',
+      tgt: 'zh',
+      texts: ['constructor', 'toString', '__proto__', 'normal']
+    });
+    check(
+      '缓存命中对象无原型，原型属性不误命中且 __proto__ 可正常命中',
+      Object.getPrototypeOf(hitResult.hits) === null &&
+        hasOwn(hitResult.hits, 'constructor') &&
+        hitResult.hits.constructor === 'ctor' &&
+        !hasOwn(hitResult.hits, 'toString') &&
+        hasOwn(hitResult.hits, '__proto__') &&
+        hitResult.hits['__proto__'] === 'proto' &&
+        hitResult.hits.normal === 'normal',
+      {
+        proto: Object.getPrototypeOf(hitResult.hits),
+        keys: Object.keys(hitResult.hits),
+        hits: hitResult.hits
+      }
+    );
+  } finally {
+    CLT.idb = savedIdb;
+  }
 
   /* ---------- 5. 消息装箱 ---------- */
   const texts = [];

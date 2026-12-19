@@ -135,7 +135,8 @@
       for (const text of texts) keys.push(keyOf(src, tgt, await hashText(text)));
 
       const records = await CLT.idb.getMany(STORE, keys);
-      const hits = {};
+      // 原文是任意用户输入：用无原型对象，避免 "constructor"/"__proto__" 命中 Object.prototype
+      const hits = Object.create(null);
       const touch = [];
       const now = Date.now();
 

@@ -54,6 +54,22 @@
    */
   const VISIBILITY_ATTRIBUTES = new Set(['hidden', 'aria-hidden', 'popover', 'style', 'class']);
 
+  /** 规范允许 attachShadow() 的内置元素（自定义元素与 is= 另行判断） */
+  const BUILTIN_SHADOW_HOSTS = new Set([
+    'ARTICLE', 'ASIDE', 'BLOCKQUOTE', 'BODY', 'DIV', 'FOOTER', 'H1', 'H2', 'H3', 'H4',
+    'H5', 'H6', 'HEADER', 'MAIN', 'NAV', 'P', 'SECTION', 'SPAN'
+  ]);
+  /** 普通内置元素数量庞大：单独限量并设置有效期，避免普通 div 长期占满候选表与轮询 */
+  const BUILTIN_SHADOW_CANDIDATE_LIMIT = 25;
+  const BUILTIN_SHADOW_CANDIDATE_TTL_MS = 5000;
+
+  function isCustomShadowHost(element) {
+    if (!element || element.nodeType !== 1) return false;
+    const tag = String(element.tagName || '');
+    if (tag.indexOf('-') !== -1) return true;
+    return typeof element.hasAttribute === 'function' && element.hasAttribute('is');
+  }
+
   /** 路由层按帧数分摊预算可能给出任意正整数；非法值一律回落到全局上限 */
   function positiveInt(value, fallback) {
     return Number.isInteger(value) && value > 0 ? value : fallback;
@@ -64,7 +80,10 @@
    * 支持 Shadow DOM 宿主边界；没有 lang 时返回 null，不猜。
    */
   function langFromElement(element) {
-    let node = element && element.nodeType === 3 ? element.parentElement : element;
+    let node = element;
+    if (node && node.nodeType === 3) {
+      node = node.parentElement || (node.parentNode && node.parentNode.host) || null;
+    }
     while (node) {
       if (typeof node.getAttribute === 'function') {
         const raw = node.getAttribute('lang') || node.getAttribute('xml:lang');
@@ -169,14 +188,20 @@
       this.status = STATUS.IDLE;
       /** 'bilingual' | 'immersive'：阅读区是「插译文」还是「就地换掉原文」 */
       this.mode = CLT.DEFAULT_SETTINGS.defaultMode;
-      /** 本次运行的预算：多帧时由 SW 按可达帧数分摊，单帧时等于全局上限 */
+      /** 本次运行预算：多帧时由 SW 按可达帧数分摊，单帧时等于全局上限 */
       this.maxUnits = LIMITS.PAGE_MAX_UNITS;
+      /** 检测模型对当前 run 不可用时，不再为每个外语片段重复触发 create() */
+      this.foreignDetectUnavailable = false;
       this.maxChars = LIMITS.PAGE_MAX_CHARS;
       this.maxDynamicUnits = LIMITS.PAGE_DYNAMIC_MAX_UNITS;
       /** 短句合并：相邻 block/inside 短单元合并成一次请求（可被 start({merge:false}) 关闭） */
       this.mergeEnabled = LIMITS.ENGINE_MERGE_SHORT_UNITS !== false;
       this.pairInfo = { src: 'auto', tgt: 'zh-Hans' };
       this.enginePair = { source: 'auto', target: 'zh-Hans' };
+      /** 最近一次 start() 请求的原始源语言（保留 auto，不被解析后的 pairInfo 覆盖） */
+      this.requestedSource = 'auto';
+      /** 每次 start() +1：用于判断延迟执行的 restore 样式清理是否已过期 */
+      this.styleEpoch = 0;
       this.units = [];
       this.total = 0;
       this.totalChars = 0;
@@ -307,6 +332,8 @@
        * shadowRoot 出现或宿主断开，再用轻量复查补挂监听。
        */
       this.shadowCandidates = new Set();
+      /** 内置元素的迟挂 shadow 候选：element -> { expiresAt, dynamic }；限量且有有效期 */
+      this.builtInShadowCandidates = new Map();
       this.shadowPollTimer = null;
       /** 已挂过 customElements.whenDefined 的标签，避免重复订阅 */
       this.shadowDefinedTags = new Set();
@@ -400,6 +427,9 @@
         this.restore();
       }
 
+      // 新 run 在 restore 之后开始：递增代际，让延迟执行的旧 restore 样式清理失效
+      this.styleEpoch += 1;
+      this.requestedSource = source;
       this.pairInfo = { src: source, tgt: target };
       this.enginePair = { source, target };
       this.mode = mode;
@@ -408,6 +438,7 @@
       this.prefetched.clear();
       this.pendingWrites.length = 0;
       this.unitLang.clear();
+      this.foreignDetectUnavailable = false;
       this.sourceConfidence = 0;
       this.sourceStrategy = 'configured';
       this.autoSource = source === 'auto';
@@ -502,10 +533,11 @@
       // 快路径：**每一段**都已是目标语言，才整页不翻。
       // 只要还夹着一段外语，就必须继续走（按单元逐段判定），不能因为样本是中文就整页放弃。
       // 整句连译单元按片段判定：长中文段里夹一个短英文链接，整段占比会掩盖外语片段。
-      const targetLike = this.units.filter((unit) => this.unitIsTargetLike(unit, target));
+      const targetLike = this.units.filter((unit) => this.unitIsTargetLike(unit, target, documentLanguage()));
       // 再加一层「没有明确外语文字」：looksLikeTarget 只看目标文字占比，
       // 必须排除「中文页面里夹日文/韩文」这种整页被同语言早退的情况。
-      if (targetLike.length === this.units.length && !this.hasForeignUnits(target)) {
+      const pageContext = documentLanguage();
+      if (targetLike.length === this.units.length && !this.hasForeignUnits(target, pageContext)) {
         this.status = STATUS.DONE;
         this.note = 'same-language';
         this.finishedAt = Date.now();
@@ -554,6 +586,9 @@
     /** 恢复原文：还原原地替换的文本 → 删插入节点 → 清标记 → 去样式 → 断开监听 */
     restore() {
       this.cancel();
+      // 延迟移除样式时只允许属于本次恢复的代际执行：
+      // restart 会在同一帧注入新样式，旧任务迟到执行不能把它删掉
+      const restoreEpoch = this.styleEpoch;
 
       // 1) 先还原被原地替换的文本节点（同一行里可能同时存在"改文本"和"插节点"两种痕迹）
       let restoredText = 0;
@@ -627,7 +662,7 @@
           }
           this.pendingRemoval.delete(node);
         }
-        CLT.pageStyles.remove();
+        if (this.styleEpoch === restoreEpoch) CLT.pageStyles.remove();
       };
 
       // 大批量删除按帧预算分片（Google Gx 同款）；无 rAF 或节点很少时同步提交
@@ -698,13 +733,16 @@
      * 取样：只取"不是目标语言"的单元做源语言判定
      * 混合页面里如果拿中文段落当样本，会把整页判成中文，外语段落就永远翻不了。
      */
-    sampleText(target) {
+    sampleText(target, contextLang) {
       const parts = [];
       let chars = 0;
+      const context = contextLang === undefined ? documentLanguage() : contextLang;
 
       // 先取长文本：电商/SPA 的首屏导航常是英文品牌词（"Download App"、"Sign in"），
       // 按文档顺序取样会把整页判成 en；正文长段才是源语言的可靠证据。
-      const eligible = this.units.filter((unit) => !CLT.lang.looksLikeTarget(unit.text, target));
+      const eligible = this.units.filter(
+        (unit) => !CLT.lang.looksLikeTarget(unit.text, target, langFromElement(unit.el || unit.node) || context)
+      );
       const longUnits = eligible.filter((unit) => unit.text.length >= 120);
       const shortUnits = eligible.filter((unit) => unit.text.length < 120);
 
@@ -731,12 +769,22 @@
      * 整句连译单元要求每个片段都是目标语言——否则"长中文段 + 短英文链接"会因为
      * 汉字占比高而被误判成整段中文，链接永远不进模型。
      */
-    unitIsTargetLike(unit, target) {
+    unitIsTargetLike(unit, target, contextLang) {
+      const fallback = contextLang === undefined ? documentLanguage() : contextLang;
       if (unit.mode === 'inplace-run') {
         const items = Array.isArray(unit.runNodes) ? unit.runNodes : [];
-        return items.length > 0 && items.every((item) => CLT.lang.looksLikeTarget(item.text, target));
+        return (
+          items.length > 0 &&
+          items.every((item) =>
+            CLT.lang.looksLikeTarget(item.text, target, langFromElement(item.node) || fallback)
+          )
+        );
       }
-      return CLT.lang.looksLikeTarget(unit.text, target);
+      return CLT.lang.looksLikeTarget(
+        unit.text,
+        target,
+        langFromElement(unit.el || unit.node) || fallback
+      );
     }
 
     /**
@@ -744,21 +792,64 @@
      * 目标是中文这类文字可判的语言时，凡不是目标文字的都算外语；
      * 目标是拉丁语系时，只能靠"明显是另一种文字"（如中文单元）来判断。
      */
-    hasForeignUnits(target) {
+    hasForeignUnits(target, contextLang) {
       const targetScript = CLT.lang.scriptedTarget(target);
-      const isForeignText = (text) => {
+      const fallback = contextLang === undefined ? documentLanguage() : contextLang;
+      const isForeignText = (text, node) => {
         const scripted = CLT.lang.scriptLanguage(text);
         if (scripted) return !CLT.lang.isSameLanguage(scripted, target);
-        return !!targetScript && !CLT.lang.looksLikeTarget(text, target);
+        return (
+          !!targetScript &&
+          !CLT.lang.looksLikeTarget(text, target, langFromElement(node) || fallback)
+        );
       };
 
       return this.units.some((unit) => {
         if (unit.mode === 'inplace-run') {
           const items = Array.isArray(unit.runNodes) ? unit.runNodes : [];
-          return items.some((item) => isForeignText(item.text));
+          return items.some((item) => isForeignText(item.text, item.node));
         }
-        return isForeignText(unit.text);
+        return isForeignText(unit.text, unit.el || unit.node);
       });
+    }
+
+    /**
+     * 整块/片段上下文判定为目标语言、但文本明显不是目标语言时，用检测模型识别片段语言。
+     * 同一文本只检测一次；模型不可用则返回 null（保持原有跳过行为）。
+     */
+    async resolveForeignSource(text, target) {
+      const cacheKey = `foreign|${target}|${text}`;
+      if (this.unitLang.has(cacheKey)) return this.unitLang.get(cacheKey);
+      if (this.foreignDetectUnavailable) return null;
+      let resolved = null;
+      try {
+        const detection = await CLT.detector.resolveSource(text, {
+          target,
+          timeoutMs: LIMITS.PAGE_DETECT_TIMEOUT_MS
+        });
+        if (!detection.ok) {
+          const code = detection.error && detection.error.code;
+          if (code === ERROR_CODES.NEED_USER_GESTURE) this.recordMissingModel({ kind: 'detector' });
+          if (
+            code === ERROR_CODES.NEED_USER_GESTURE ||
+            code === ERROR_CODES.UNSUPPORTED ||
+            code === ERROR_CODES.DOWNLOAD_FAILED ||
+            code === ERROR_CODES.TIMEOUT
+          ) {
+            this.foreignDetectUnavailable = true;
+          }
+        } else if (detection.data && detection.data.lang && detection.data.lang !== 'und') {
+          const lang = CLT.lang.toUiCode(detection.data.lang);
+          if (!CLT.lang.isSameLanguage(lang, target)) {
+            resolved = lang;
+            this.stats.unitDetected += 1;
+          }
+        }
+      } catch (err) {
+        resolved = null;
+      }
+      this.unitLang.set(cacheKey, resolved);
+      return resolved;
     }
 
     /**
@@ -795,10 +886,10 @@
         return CLT.lang.isSameLanguage(scripted, target) ? null : CLT.lang.toUiCode(scripted);
       }
 
-      if (CLT.lang.looksLikeTarget(text, target)) return null;
+      const htmlLang = langFromElement(unit.el || unit.node);
+      if (CLT.lang.looksLikeTarget(text, target, htmlLang || documentLanguage())) return null;
 
       // 同一段文本在不同 [lang] 上下文里可能属于不同语言，缓存键必须带上下文
-      const htmlLang = langFromElement(unit.el || unit.node);
       const cacheKey = `${htmlLang || ''}|${text}`;
       if (this.unitLang.has(cacheKey)) return this.unitLang.get(cacheKey);
 
@@ -894,7 +985,7 @@
 
         if (
           CLT.lang.isSameLanguage(resolvedSource, this.pairInfo.tgt) &&
-          !this.hasForeignUnits(this.pairInfo.tgt)
+          !this.hasForeignUnits(this.pairInfo.tgt, documentLanguage() || resolvedSource)
         ) {
           this.status = STATUS.DONE;
           this.note = 'same-language';
@@ -934,12 +1025,13 @@
           maxNodes: LIMITS.PAGE_BATCH_MAX_NODES,
           maxChars: LIMITS.PAGE_BATCH_MAX_CHARS
         });
-        this.batchQueue = new CLT.queues.LimitedQueue({
+        const batchQueue = new CLT.queues.LimitedQueue({
           name: 'page-batch',
           concurrency: LIMITS.PAGE_BATCH_CONCURRENCY,
           maxPending: batches.length,
           defaultTimeoutMs: LIMITS.PAGE_BATCH_TIMEOUT_MS
         });
+        this.batchQueue = batchQueue;
         this.mark('batch', {
           count: batches.length,
           units: ordered.length,
@@ -950,7 +1042,7 @@
           const progress = { done: 0 };
           // LimitedQueue 的批次 signal 已联动整页 signal：批超时或整页取消都会 abort，
           // runBatch 必须拿着它才能真停下来（而不是变成继续灌请求的僵尸批次）。
-          return this.batchQueue
+          return batchQueue
             .run((batchSignal) => this.runBatch(batch, token, progress, batchSignal), {
               signal,
               timeoutMs: LIMITS.PAGE_BATCH_TIMEOUT_MS
@@ -958,7 +1050,9 @@
             .catch((err) => this.onBatchError(batch, progress, err, token, index));
         });
         await Promise.all(jobs);
-        this.batchQueue = null;
+        // 重启后旧 run 的迟到收尾不能清掉新 run 的队列或诊断
+        if (stale()) return;
+        if (this.batchQueue === batchQueue) this.batchQueue = null;
         this.mark('apply', {
           translated: this.stats.translated,
           cacheHits: this.stats.cacheHits,
@@ -1013,19 +1107,18 @@
 
         const group = groupOf.get(unit);
         const landedBefore = this.stats.translated + this.stats.cacheHits;
+        let handled = 0;
         if (group) {
           if (handledGroups.has(group)) continue;
           handledGroups.add(group);
-          await this.translateGroup(group, token, priority, batchSignal);
-          progress.done += group.units.length;
-          this.processed += group.units.length;
-          if (lazy) this.lazyQueued = Math.max(0, this.lazyQueued - group.units.length);
+          handled = await this.translateGroup(group, token, priority, batchSignal);
         } else {
           await this.translateUnit(unit, token, priority, batchSignal);
-          progress.done += 1;
-          this.processed += 1;
-          if (lazy) this.lazyQueued = Math.max(0, this.lazyQueued - 1);
+          handled = 1;
         }
+        progress.done += handled;
+        this.processed += handled;
+        if (lazy) this.lazyQueued = Math.max(0, this.lazyQueued - handled);
 
         // 动态补翻分流到懒加载的单元：落地时才计入动态预算，失败/跳过的只释放预留
         if (lazy) {
@@ -1161,17 +1254,20 @@
         const code = err && err.code;
         if (code === ERROR_CODES.CANCELLED || FATAL_CODES.has(code)) throw err;
         if (code === ERROR_CODES.NEED_USER_GESTURE) {
-          this.skipForMissingModel({ kind: 'pair', source, target: this.pairInfo.tgt });
-          // skipForMissingModel 只记了 1 段，剩下的合并单元也要计入
-          this.stats.missingModelUnits += units.length - 1;
-          return;
+          this.recordMissingModel({ kind: 'pair', source, target: this.pairInfo.tgt });
+          // 合并请求整组缺模型：每个单元都计入失败/缺失模型，保证 processed 与统计一致
+          this.stats.failed += units.length;
+          this.stats.missingModelUnits += units.length;
+          return units.length;
         }
         this.stats.mergeFallbacks += 1;
+        let handled = 0;
         for (const unit of units) {
-          if (batchSignal && batchSignal.aborted) return;
+          if (batchSignal && batchSignal.aborted) return handled;
           await this.translateUnit(unit, token, priority, batchSignal);
+          handled += 1;
         }
-        return;
+        return handled;
       }
 
       if (
@@ -1186,20 +1282,25 @@
       const parts = CLT.domRules.splitByPlaceholders(output, separators);
       if (!parts || parts.length !== units.length || parts.some((part) => !part.trim())) {
         this.stats.mergeFallbacks += 1;
+        let handled = 0;
         for (const unit of units) {
-          if (batchSignal && batchSignal.aborted) return;
+          if (batchSignal && batchSignal.aborted) return handled;
           await this.translateUnit(unit, token, priority, batchSignal);
+          handled += 1;
         }
-        return;
+        return handled;
       }
 
       this.stats.mergeGroups += 1;
+      let committed = 0;
       for (let i = 0; i < units.length; i += 1) {
         // 合并批次超时：剩下的片段不再落地，避免"超时后还在写页"
-        if (batchSignal && batchSignal.aborted) return;
+        if (batchSignal && batchSignal.aborted) return committed;
         await this.commitUnitOutput(units[i], parts[i].trim(), source, token, priority, batchSignal);
         this.stats.mergedUnits += 1;
+        committed += 1;
       }
+      return committed;
     }
 
     /** 批次失败隔离：只有致命错误整体终止；超时/普通失败记为 failed 后继续 */
@@ -1272,25 +1373,26 @@
 
       const visible = this.stats.translated + this.stats.cacheHits;
       const remaining = Math.max(0, this.total - this.processed);
-      const reason = this.truncated
-        ? 'budget-exceeded'
-        : visible === 0 && this.missingModels.size > 0
-          ? 'missing-models'
-          : visible === 0 && this.stats.batchFailures > 0
-            ? 'batch-failed'
-            : visible === 0 && this.stats.failed > 0
-              ? 'all-failed'
-              : visible === 0 && this.stats.applySkipped > 0
-                ? 'no-apply'
-                : visible === 0 && this.stats.skipped > 0
-                  ? 'all-skipped'
-                  : remaining > 0 && pendingLazy > 0
-                    ? 'lazy'
-                    : remaining > 0 && this.stats.dynamicUnits >= this.maxDynamicUnits
-                      ? 'dynamic-budget'
-                      : remaining > 0
-                        ? 'partial'
-                        : null;
+      let reason = null;
+      if (this.truncated) {
+        reason = 'budget-exceeded';
+      } else if (visible === 0 && this.missingModels.size > 0) {
+        reason = 'missing-models';
+      } else if (visible === 0 && this.stats.batchFailures > 0) {
+        reason = 'batch-failed';
+      } else if (visible === 0 && this.stats.failed > 0) {
+        reason = 'all-failed';
+      } else if (visible === 0 && this.stats.applySkipped > 0) {
+        reason = 'no-apply';
+      } else if (visible === 0 && this.stats.skipped > 0) {
+        reason = 'all-skipped';
+      } else if (remaining > 0 && pendingLazy > 0) {
+        reason = 'lazy';
+      } else if (remaining > 0 && this.stats.dynamicUnits >= this.maxDynamicUnits) {
+        reason = 'dynamic-budget';
+      } else if (remaining > 0) {
+        reason = 'partial';
+      }
 
       this.status = this.truncated ? STATUS.PAUSED : STATUS.DONE;
       this.note = reason;
@@ -1603,6 +1705,8 @@
               .catch((err) => this.onBatchError(batch, progress, err, token, index));
           });
           await Promise.all(jobs);
+          // 重启后旧一轮的收尾不能清掉新 run 的懒加载队列/计数
+          if (token !== this.runToken) break;
           this.lazyQueue = null;
           this.lazyRuns += 1;
           this.mark('lazy-apply', {
@@ -1613,11 +1717,11 @@
           });
         }
       } finally {
-        this.lazyRunning = false;
-        this.lazyQueue = null;
         // 只允许"同一轮任务"的收尾：恢复原文/重新开始会换 token，
-        // 老任务不能在最后把新一轮的观察器关掉。
+        // 老任务不能在最后把新一轮的 lazyRunning/lazyQueue/观察器改掉。
         if (token === this.runToken) {
+          this.lazyRunning = false;
+          this.lazyQueue = null;
           if (this.lazyQueueUnits.length && this.lazyObserver) this.scheduleLazyFlush();
           if (this.lazyWaiting === 0 && this.lazyQueued === 0 && this.lazyObserver) this.completeLazy();
           // 动态补翻正在跑时不要再排一次：它结束时会把新的待办接过去
@@ -1679,6 +1783,25 @@
     }
 
     /* ---------- 内部：单元级 ---------- */
+
+    /** 清理已从文档移除的快照，避免长寿命 SPA 列表把游离 DOM 一直留在强 Map 里 */
+    pruneDisconnectedSnapshots() {
+      let pruned = 0;
+      for (const node of Array.from(this.replacedTexts.keys())) {
+        if (!node || !node.isConnected) {
+          this.replacedTexts.delete(node);
+          this.originalTexts.delete(node);
+          pruned += 1;
+        }
+      }
+      for (const element of Array.from(this.attributeTexts.keys())) {
+        if (!element || !element.isConnected) {
+          this.attributeTexts.delete(element);
+          pruned += 1;
+        }
+      }
+      return pruned;
+    }
 
     /**
      * 框架在收集与落盘之间换掉了 Text 节点时，尝试在仍存活的父元素里按原文找回同一段。
@@ -1940,11 +2063,17 @@
       button.textContent = uiText('正在准备模型…');
 
       const models = Array.from(this.missingModels.values());
-      const source = this.pairInfo.src;
+      const source = this.requestedSource || this.pairInfo.src;
       const target = this.pairInfo.tgt;
       const mode = this.mode;
       const dynamic = this.dynamicEnabled;
       const cache = this.cacheEnabled;
+      const budgets = {
+        maxUnits: this.maxUnits,
+        maxChars: this.maxChars,
+        maxDynamicUnits: this.maxDynamicUnits,
+        merge: this.mergeEnabled
+      };
 
       const pending = [];
       for (const model of models) {
@@ -1967,7 +2096,7 @@
       }
 
       // 实例已在本页缓存，重新跑一次整页翻译即可；不需要再碰 Popup
-      await this.start({ source, target, mode, dynamic, cache, restart: true });
+      await this.start({ source, target, mode, dynamic, cache, ...budgets, restart: true });
     }
 
     hasMissingPair(source, target) {
@@ -2040,7 +2169,7 @@
         // 整句连译必须逐片段判语言：中文段里夹英文链接时，直接套页面级 en
         // 会把整段中文也当成英文送翻（输出"译:这是..."）。只有整段同源时才整句送翻，
         // 混合语言则只补翻外语片段，目标语言片段保持原样。
-        const plan = this.resolveRunPlan(unit);
+        const plan = await this.resolveRunPlan(unit);
         const foreign = plan.filter(Boolean);
         const distinct = new Set(foreign);
         if (!foreign.length) {
@@ -2079,10 +2208,15 @@
         // 旧版本可能把原文当成"译文"记进缓存：读到这种条目按未命中处理，
         // 否则双语模式会再贴一段原文、看起来像没翻译。
         if (memoized && memoized.trim() !== unit.text.trim()) {
-          if (this.applyTranslation(unit, memoized)) this.stats.cacheHits += 1;
-          return;
+          if (this.applyTranslation(unit, memoized)) {
+            this.stats.cacheHits += 1;
+            return;
+          }
+          // 记忆内容已无法应用（如整句结构变化）：删掉后继续走正常推理/回退
+          this.memo.delete(key);
+        } else {
+          this.memo.delete(key);
         }
-        this.memo.delete(key);
       }
 
       // 跨会话缓存命中：直接复用译文，不进队列（键带源语言，避免多语言串译）
@@ -2169,9 +2303,11 @@
         return;
       }
 
-      this.remember(key, output);
       const applied = this.applyTranslation(unit, output);
       if (applied) {
+        // 只有真正落地的译文才进记忆：整句占位符损坏时 applyRun 会失败并走逐节点回退，
+        // 提前 remember 会让后续相同单元命中坏译文且不再回退。
+        this.remember(key, output);
         this.stats.translated += 1;
         if (unit.mode === 'attribute' || unit.mode === 'placeholder') {
           if ((unit.attr || 'placeholder') === 'placeholder') this.stats.placeholder += 1;
@@ -2248,7 +2384,7 @@
      * 优先级与 resolveUnitSource 一致：文字语种 → [lang] → 页面级结论；
      * 手动指定源语言时，非文字可判的片段统一用它。
      */
-    resolveRunPlan(unit) {
+    async resolveRunPlan(unit) {
       const target = this.pairInfo.tgt;
       const pageSource = this.pairInfo.src;
       const usablePageSource =
@@ -2256,17 +2392,37 @@
           ? pageSource
           : null;
       const manualSource = !this.autoSource ? usablePageSource : null;
+      const items = Array.isArray(unit.runNodes) ? unit.runNodes : [];
+      const plan = [];
 
-      return (unit.runNodes || []).map((item) => {
+      for (const item of items) {
         const text = item.text;
         const scripted = CLT.lang.scriptLanguage(text);
-        if (scripted) return CLT.lang.isSameLanguage(scripted, target) ? null : CLT.lang.toUiCode(scripted);
-        if (CLT.lang.looksLikeTarget(text, target)) return null;
-        if (manualSource) return manualSource;
-        const htmlLang = langFromElement(item.node && item.node.parentElement);
-        if (htmlLang) return CLT.lang.isSameLanguage(htmlLang, target) ? null : htmlLang;
-        return usablePageSource;
-      });
+        if (scripted) {
+          plan.push(CLT.lang.isSameLanguage(scripted, target) ? null : CLT.lang.toUiCode(scripted));
+          continue;
+        }
+        const htmlLang = langFromElement(item.node);
+        if (CLT.lang.looksLikeTarget(text, target, htmlLang || documentLanguage())) {
+          plan.push(null);
+          continue;
+        }
+        if (manualSource) {
+          plan.push(manualSource);
+          continue;
+        }
+        if (htmlLang && !CLT.lang.isSameLanguage(htmlLang, target)) {
+          plan.push(htmlLang);
+          continue;
+        }
+        if (usablePageSource) {
+          plan.push(usablePageSource);
+          continue;
+        }
+        // 页面上下文是目标语言（或未知），但片段本身不是目标文字：识别外语后补翻
+        plan.push(await this.resolveForeignSource(text, target));
+      }
+      return plan;
     }
 
     /**
@@ -2325,7 +2481,10 @@
             lead: item.lead || '',
             trail: item.trail || '',
             text: item.text,
-            chars: item.text.length
+            chars: item.text.length,
+            // 混合语言片段：沿用计划里已判定好的源语言，避免子单元再被判成目标语言跳过
+            __cltSourceResolved: true,
+            __cltSource: plan[i]
           },
           token,
           priority,
@@ -2387,11 +2546,23 @@
         if (CLT.domRules.classifyText(text, { minChars: 2 }) !== null) continue;
 
         const scripted = CLT.lang.scriptLanguage(text);
-        const source = scripted
-          ? CLT.lang.toUiCode(scripted)
-          : langFromElement(node.parentElement) || pageSource;
+        const contextLang = langFromElement(node.parentElement || node) || pageSource || documentLanguage();
+        if (CLT.lang.looksLikeTarget(text, target, contextLang)) continue;
+        let source = null;
+        if (scripted) {
+          const scriptUi = CLT.lang.toUiCode(scripted);
+          if (CLT.lang.isSameLanguage(scriptUi, target)) continue;
+          source = scriptUi;
+        } else {
+          if (contextLang && !CLT.lang.isSameLanguage(contextLang, target)) {
+            source = contextLang;
+          } else {
+            // 中文页面里的英文链接：页面级结论是目标语言，需要检测模型识别片段语言
+            source = await this.resolveForeignSource(text, target);
+            if (token !== this.runToken) return handled > 0;
+          }
+        }
         if (!source || CLT.lang.isSameLanguage(source, target)) continue;
-        if (CLT.lang.looksLikeTarget(text, target)) continue;
 
         const raw = node.nodeValue || '';
         const subUnit = {
@@ -2403,7 +2574,10 @@
           lead: (raw.match(/^\s*/) || [''])[0],
           trail: (raw.match(/\s*$/) || [''])[0],
           text,
-          chars: text.length
+          chars: text.length,
+          // 片段源语言已在此判定，直接交给翻译单元使用
+          __cltSourceResolved: true,
+          __cltSource: source
         };
         await this.translateUnit(subUnit, token, priority, batchSignal);
         handled += 1;
@@ -2426,7 +2600,7 @@
         if (!unit || !unit.text) continue;
         // 整句连译按片段预取，命中后由 composeCachedRun 拼回整句
         if (unit.mode === 'inplace-run') {
-          const plan = this.resolveRunPlan(unit);
+          const plan = await this.resolveRunPlan(unit);
           const items = Array.isArray(unit.runNodes) ? unit.runNodes : [];
           for (let i = 0; i < items.length; i += 1) add(plan[i], items[i].text);
           continue;
@@ -2664,6 +2838,11 @@
         this.stats.applySkipped += 1;
         return false;
       }
+      // 推理期间页面被框架改写：旧译文对应不上新原文，放弃写入交给动态补翻重收
+      if (CLT.domRules.normalizeText(original) !== CLT.domRules.normalizeText(unit.text)) {
+        this.stats.applySkipped += 1;
+        return false;
+      }
 
       let record = this.inlineTranslations.get(node);
       if (record && record.span && record.span.isConnected) {
@@ -2787,6 +2966,11 @@
           return false;
         }
         this.discardStaleTranslation(node);
+        // 推理期间节点被改写：写回会覆盖新内容，放弃后由上层退回逐节点翻译
+        if (CLT.domRules.normalizeText(node.nodeValue || '') !== item.text) {
+          this.stats.applySkipped += 1;
+          return false;
+        }
       }
 
       const fragments = CLT.domRules.splitByPlaceholders(translation, unit.runSeparators || []);
@@ -2887,6 +3071,20 @@
           this.stats.applySkipped += 1;
           return false;
         }
+        // 推理期间页面被改写：整组当前文本必须仍与送翻时一致，否则放弃写入
+        const currentJoined = parts
+          .map((part) =>
+            part.type === 'text'
+              ? (part.node && typeof part.node.nodeValue === 'string' ? part.node.nodeValue : '')
+              : part.placeholder
+          )
+          .join('')
+          .replace(/\s+/g, ' ')
+          .trim();
+        if (currentJoined !== unit.text) {
+          this.stats.applySkipped += 1;
+          return false;
+        }
         for (const part of textParts) this.discardStaleTranslation(part.node);
 
         // 每个文本片段的编号 = 它前面出现过的内联元素个数。
@@ -2908,10 +3106,17 @@
           }
           used.add(index);
           const node = part.node;
-          let value = fragments[index] || '';
+          const rawFragment = fragments[index] || '';
+          const original = typeof node.nodeValue === 'string' ? node.nodeValue : '';
+          // 有内容的原文被译成空串 = 模型丢内容，宁可整组回退也不能清空页面文字
+          if (!String(rawFragment).trim() && original.trim()) {
+            this.stats.applySkipped += 1;
+            return false;
+          }
+          let value = rawFragment;
           if (part === textParts[0]) value = `${unit.lead || ''}${value}`;
           if (part === textParts[textParts.length - 1]) value = `${value}${unit.trail || ''}`;
-          writes.push({ node, original: typeof node.nodeValue === 'string' ? node.nodeValue : '', value });
+          writes.push({ node, original, value });
         }
 
         // 没被任何文本节点消费的片段必须为空（相邻内联元素之间本来就夹着空文本）
@@ -2935,6 +3140,11 @@
         return writes.some((write) => write.value !== write.original);
       }
 
+      // 单个文本节点原地替换：推理期间页面被改写则放弃写入
+      if (CLT.domRules.normalizeText(original) !== CLT.domRules.normalizeText(unit.text)) {
+        this.stats.applySkipped += 1;
+        return false;
+      }
       if (original === translation) {
         this.stats.applySkipped += 1;
         return false;
@@ -2981,17 +3191,12 @@
       this.observeRoot(observeBase);
 
       // MutationObserver 不跨 Shadow 边界：组件内的文本覆写要单独挂观察器；
-      // 同一趟遍历顺便登记「首次扫描时已存在、但还没挂 shadowRoot」的自定义元素宿主——
+      // 同一趟遍历顺便登记「首次扫描时已存在、但还没挂 shadowRoot」的候选宿主——
       // 页面骨架先出现、数据返回后才 attachShadow 的组件（电商 SPA 常见）就靠它们
       // 在 attach 之后被补挂监听，否则 shadow 内部之后的所有改写都没有任何记录。
-      let shadowCandidatesSeen = 0;
-      const shadowCandidateLimit = LIMITS.PAGE_SHADOW_CANDIDATE_LIMIT || 100;
       const roots = CLT.domRules.allRenderRoots(document, (element) => {
-        if (shadowCandidatesSeen >= shadowCandidateLimit) return;
-        if (!this.isShadowHostCandidate(element)) return;
         if (element.shadowRoot) return;
-        this.trackShadowCandidate(element);
-        shadowCandidatesSeen += 1;
+        this.trackShadowCandidate(element, { static: true });
       });
       for (const root of roots) {
         if (root !== document && root.nodeType === 11 && typeof root.childNodes !== 'undefined') {
@@ -3040,13 +3245,13 @@
       return added;
     }
 
-    /** 自定义元素（标签带 -）或带 is 的定制内置元素才可能 attachShadow */
+    /** 自定义元素、带 is 的定制内置元素，以及规范允许 attachShadow 的内置元素都可能成为宿主 */
     isShadowHostCandidate(element) {
       if (!element || element.nodeType !== 1) return false;
       const tag = String(element.tagName || '');
       if (!tag) return false;
-      if (tag.indexOf('-') !== -1) return true;
-      return typeof element.hasAttribute === 'function' && element.hasAttribute('is');
+      if (isCustomShadowHost(element)) return true;
+      return BUILTIN_SHADOW_HOSTS.has(tag.toUpperCase());
     }
 
     /**
@@ -3057,9 +3262,43 @@
      * 一次性延迟队列会永远错过它，之后 shadow 内部的渲染同样没有任何记录。
      * 这里持续保留候选直到 shadowRoot 出现或宿主断开，再由轻量复查补挂监听。
      */
-    trackShadowCandidate(element) {
+    hasShadowCandidates() {
+      return this.shadowCandidates.size > 0 || this.builtInShadowCandidates.size > 0;
+    }
+
+    removeShadowCandidate(element) {
+      this.shadowCandidates.delete(element);
+      this.builtInShadowCandidates.delete(element);
+    }
+
+    trackShadowCandidate(element, options) {
       if (!this.observer || !this.isShadowHostCandidate(element)) return false;
       if (element.shadowRoot) return false;
+
+      if (!isCustomShadowHost(element)) {
+        if (this.builtInShadowCandidates.has(element)) return false;
+        const isStatic = !!(options && options.static);
+        if (this.builtInShadowCandidates.size >= BUILTIN_SHADOW_CANDIDATE_LIMIT) {
+          if (isStatic) return false;
+          // 动态新增的内置宿主优先于首次扫描的静态候选：淘汰最老的静态候选，总数仍不超过硬上限
+          let evict = null;
+          for (const [candidate, meta] of this.builtInShadowCandidates) {
+            if (!meta || !meta.dynamic) {
+              evict = candidate;
+              break;
+            }
+          }
+          if (!evict) return false;
+          this.builtInShadowCandidates.delete(evict);
+        }
+        this.builtInShadowCandidates.set(element, {
+          expiresAt: Date.now() + BUILTIN_SHADOW_CANDIDATE_TTL_MS,
+          dynamic: !isStatic
+        });
+        this.scheduleShadowPoll(LIMITS.PAGE_SHADOW_SWEEP_DELAY_MS);
+        return true;
+      }
+
       if (this.shadowCandidates.has(element)) return false;
       const limit = LIMITS.PAGE_SHADOW_CANDIDATE_LIMIT || 100;
       if (this.shadowCandidates.size >= limit) return false;
@@ -3099,14 +3338,14 @@
     }
 
     scheduleShadowPoll(delay) {
-      if (!this.observer || !this.shadowCandidates.size) return;
+      if (!this.observer || !this.hasShadowCandidates()) return;
       if (this.shadowPollTimer !== null) return;
       const fallback = LIMITS.PAGE_SHADOW_POLL_MS || 500;
       const wait = Number.isFinite(delay) && delay >= 0 ? delay : fallback;
       this.shadowPollTimer = setTimeout(() => {
         this.shadowPollTimer = null;
         this.sweepShadowCandidates();
-        if (this.observer && this.shadowCandidates.size) {
+        if (this.observer && this.hasShadowCandidates()) {
           // 只复查已知候选宿主的 shadowRoot 属性，不是全页扫描
           this.scheduleShadowPoll(fallback);
         }
@@ -3118,8 +3357,23 @@
      * 发现后补挂观察器并把宿主登记为变更根，把挂载前已经渲染好的内容补翻一次。
      */
     sweepShadowCandidates() {
-      if (!this.observer || !this.shadowCandidates.size) return 0;
+      if (!this.observer || !this.hasShadowCandidates()) return 0;
       let adopted = 0;
+      const now = Date.now();
+      for (const [host, meta] of Array.from(this.builtInShadowCandidates.entries())) {
+        const expiresAt = meta && typeof meta === 'object' ? meta.expiresAt : meta;
+        if (!host || host.isConnected === false || !(expiresAt > now)) {
+          this.builtInShadowCandidates.delete(host);
+          continue;
+        }
+        if (!host.shadowRoot) continue;
+        const observed = this.observeShadowRootsIn(host);
+        this.builtInShadowCandidates.delete(host);
+        if (!observed) continue;
+        adopted += 1;
+        this.addDynamicRoot(host);
+        this.watchLateShadowRoots(host.shadowRoot);
+      }
       for (const host of Array.from(this.shadowCandidates)) {
         if (!host || host.isConnected === false) {
           this.shadowCandidates.delete(host);
@@ -3164,11 +3418,11 @@
         let adopted = 0;
         for (const candidate of roots) {
           if (!candidate || candidate.isConnected === false) {
-            this.shadowCandidates.delete(candidate);
+            this.removeShadowCandidate(candidate);
             continue;
           }
           if (!candidate.shadowRoot) continue; // 仍没挂：留给 shadowPoll 继续复查
-          this.shadowCandidates.delete(candidate);
+          this.removeShadowCandidate(candidate);
           if (!this.observeShadowRootsIn(candidate)) continue;
           adopted += 1;
           this.addDynamicRoot(candidate);
@@ -3214,6 +3468,7 @@
       }
       this.shadowSweepRoots.length = 0;
       this.shadowCandidates.clear();
+      this.builtInShadowCandidates.clear();
       this.shadowDefinedTags.clear();
       this.dynamicRoots.length = 0;
       this.dynamicPending = false;
@@ -3784,6 +4039,7 @@
     /** 单轮动态补翻：收集变更子树 → 过滤已处理 → 按批翻译（与主流程共用预算与合并策略） */
     async runDynamicPass(token) {
       this.dynamicWaitLazy = false;
+      this.pruneDisconnectedSnapshots();
       const remaining =
         this.maxDynamicUnits - this.stats.dynamicUnits - this.dynamicLazyPending;
       if (remaining <= 0) {
@@ -3841,9 +4097,13 @@
           // 必须带上当前模式：漏传会退回 collector 的默认值 bilingual，
           // 于是沉浸式页面里新插入的内容仍然冒出 .clt-tr 块（节点混搭）。
           mode: this.mode,
-          // 已翻译过的节点直接丢弃且不占预算：沉浸式下重扫父容器时，
-          // 前面成百上千段旧译文会把窗口吃光，末尾的新段落永远收集不到。
-          isSkipped: (unit) => this.isUnitHandled(unit)
+          // 已翻译过的节点与已排进 FrameWriter 的节点直接丢弃且不占预算：
+          // 否则前者会占满窗口，后者会因截断把根丢回队列后又被 pendingApply 过滤掉。
+          isSkipped: (unit) => {
+            if (this.isUnitHandled(unit)) return true;
+            const element = unitElement(unit);
+            return !!(element && this.pendingApply.has(element));
+          }
         });
 
         for (const unit of collected.units) {
@@ -4543,7 +4803,15 @@
       let chars = 0;
       for (const unit of units || []) {
         if (!unit || typeof unit.text !== 'string' || !unit.text) continue;
-        if (CLT.lang.looksLikeTarget(unit.text, target)) continue;
+        if (
+          CLT.lang.looksLikeTarget(
+            unit.text,
+            target,
+            langFromElement(unit.el || unit.node) || documentLanguage()
+          )
+        ) {
+          continue;
+        }
         parts.push(unit.text);
         chars += unit.text.length;
         if (chars >= 500) break;

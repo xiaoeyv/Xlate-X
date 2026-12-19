@@ -215,35 +215,41 @@
     const frames = [];
     const skipped = [];
 
-    for (const item of listed) {
-      try {
-        if (opts.readOnly) {
-          const alive = await ping(tabId, { frameId: item.frameId });
-          if (!alive) {
-            skipped.push({ ...item, reason: 'not-injected' });
-            continue;
+    // 各帧互相独立：并发探测/注入，避免一个卡住的帧串行拖慢后续所有帧
+    const outcomes = await Promise.all(
+      listed.map(async (item) => {
+        try {
+          if (opts.readOnly) {
+            const alive = await ping(tabId, { frameId: item.frameId });
+            if (!alive) return { skipped: { ...item, reason: 'not-injected' } };
+            return { frame: { ...item, injected: false } };
           }
-          frames.push({ ...item, injected: false });
-          continue;
-        }
 
-        const ready = await ensureContentScript(tabId, { frameId: item.frameId });
-        if (!ready.ok) {
-          skipped.push({
-            ...item,
-            reason: ready.error && ready.error.code ? ready.error.code : ERROR_CODES.INTERNAL,
-            detail: ready.error && ready.error.detail ? ready.error.detail : null
-          });
-          continue;
+          const ready = await ensureContentScript(tabId, { frameId: item.frameId });
+          if (!ready.ok) {
+            return {
+              skipped: {
+                ...item,
+                reason: ready.error && ready.error.code ? ready.error.code : ERROR_CODES.INTERNAL,
+                detail: ready.error && ready.error.detail ? ready.error.detail : null
+              }
+            };
+          }
+          return { frame: { ...item, injected: ready.injected } };
+        } catch (err) {
+          return {
+            skipped: {
+              ...item,
+              reason: ERROR_CODES.INTERNAL,
+              detail: String(err)
+            }
+          };
         }
-        frames.push({ ...item, injected: ready.injected });
-      } catch (err) {
-        skipped.push({
-          ...item,
-          reason: ERROR_CODES.INTERNAL,
-          detail: String(err)
-        });
-      }
+      })
+    );
+    for (const outcome of outcomes) {
+      if (outcome.frame) frames.push(outcome.frame);
+      if (outcome.skipped) skipped.push(outcome.skipped);
     }
 
     if (!frames.some((item) => item.frameId === 0)) {

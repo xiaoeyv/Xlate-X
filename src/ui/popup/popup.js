@@ -88,13 +88,16 @@
     const running = !!(state && state.status === 'running');
 
     ui.translate.disabled = ctx.busy || running || !ctx.pageOk;
-    ui.translate.textContent = ctx.busy
-      ? (CLT.currentLanguage === 'zh' ? '准备中…' : 'Preparing…')
-      : running
-        ? (CLT.currentLanguage === 'zh'
-            ? `翻译中 ${state.progress.done}/${state.progress.total}`
-            : `Translating ${state.progress.done}/${state.progress.total}`)
-        : tr('ui.translatePage');
+    let label = tr('ui.translatePage');
+    if (ctx.busy) {
+      label = CLT.currentLanguage === 'zh' ? '准备中…' : 'Preparing…';
+    } else if (running) {
+      label =
+        CLT.currentLanguage === 'zh'
+          ? `翻译中 ${state.progress.done}/${state.progress.total}`
+          : `Translating ${state.progress.done}/${state.progress.total}`;
+    }
+    ui.translate.textContent = label;
     ui.restore.textContent = tr('ui.restore');
 
     ui.restore.disabled = !state || state.status === 'idle';

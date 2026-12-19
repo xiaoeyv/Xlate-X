@@ -61,6 +61,8 @@
       this.handle = null;
       /** handle 是 setTimeout 句柄（后台标签页 / 无 rAF 降级），取消时要用 clearTimeout */
       this.timerHandle = false;
+      /** rAF 已排队但标签页随后被隐藏时，由这个兜底定时器继续推进 */
+      this.fallbackHandle = null;
       this.writes = 0;
       this.frames = 0;
       this.dropped = 0;
@@ -93,10 +95,28 @@
       const api = frameApi();
       if (api && !framesSuspended()) {
         this.timerHandle = false;
-        this.handle = api.request(() => {
+        const finish = () => {
           this.handle = null;
+          if (this.fallbackHandle !== null) {
+            if (hasTimers() && typeof globalThis.clearTimeout === 'function') {
+              globalThis.clearTimeout(this.fallbackHandle);
+            }
+            this.fallbackHandle = null;
+          }
           this.flush();
-        });
+        };
+        this.handle = api.request(finish);
+        if (hasTimers()) {
+          // 排 rAF 时标签页可见、回调前被切到后台时 rAF 会被挂起；
+          // 兜底定时器保证队列不会一直停在 pending
+          this.fallbackHandle = setTimeout(() => {
+            this.fallbackHandle = null;
+            if (this.handle === null) return;
+            if (api.cancel) api.cancel(this.handle);
+            this.handle = null;
+            this.flush();
+          }, 250);
+        }
         return;
       }
       // 后台标签页（rAF 被挂起）或没有 rAF：用 0ms 定时器继续推进，绝不让写入永远卡住
@@ -175,6 +195,12 @@
         this.handle = null;
       }
       this.timerHandle = false;
+      if (this.fallbackHandle !== null) {
+        if (hasTimers() && typeof globalThis.clearTimeout === 'function') {
+          globalThis.clearTimeout(this.fallbackHandle);
+        }
+        this.fallbackHandle = null;
+      }
       this.dropped += dropped;
       return dropped;
     }
